@@ -1,0 +1,274 @@
+/// Lines that don't come over HTTP: syslog over UDP and TCP, and files that get longer.
+namespace bloodsaw
+
+/// The longest message that syslog may send. What is longer is cut in pieces.
+const LONGEST: u64 = 256 * 1024
+/// Messages are gathered for this long, or until there are this many bytes.
+const GATHER_NS: u64 = 200_000_000
+const GATHER_BYTES: u64 = 512 * 1024
+const MOST_SENDERS: u64 = 1024
+
+const UDP: u64 = 1
+const TCP: u64 = 2
+/// Connections have their number plus this.
+const FIRST: u64 = 16
+
+/// Takes the messages out of what a connection sent: with their length in front (`12 <34>1 …`), or one on each line. Returns
+/// how many bytes are done.
+@overflow(wrap)
+pub fn cut_messages(b: [u8], mut out: Vec<u8>) -> u64 {
+    let at: u64 = 0
+    while at < b.len() {
+        // A line can begin with a number too, so the length only counts if a message follows it.
+        let i = at
+        let n: u64 = 0
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' && i - at < 7 {
+            n = n * 10 + (b[i] - '0').to_u64()
+            i += 1
+        }
+        if i > at && i == b.len() && i - at < 7 { return at }
+        if i > at && b[i] == ' ' {
+            if i + 1 == b.len() { return at }
+            if b[i + 1] == '<' {
+                if i + 1 + n > b.len() {
+                    if n <= LONGEST { return at }
+                    n = b.len() - i - 1
+                }
+                push_message(mut out, b[i + 1..i + 1 + n])
+                at = i + 1 + n
+                continue
+            }
+        }
+        let end = std.bytes.find_byte2(b, at, b.len(), '\n', 0)
+        if end == b.len() {
+            if end - at < LONGEST { return at }
+            push_message(mut out, b[at..end])
+            return end
+        }
+        push_message(mut out, b[at..end])
+        at = end + 1
+    }
+    at
+}
+
+priv fn push_message(mut out: Vec<u8>, m: [u8]) {
+    let s = std.bytes.trim_ascii_end(m)
+    if s.len() == 0 { return }
+    push_len(mut out, s.len())
+    out.push_bytes(s)
+}
+
+/// What is gathered, and since when.
+priv struct Gathered { bytes: Vec<u8> = [], since: u64 = 0 }
+
+/// Hands over what was gathered. If the store doesn't take it, it stays here, and the senders over TCP have to wait.
+priv fn Gathered.pass(mut g: Gathered) -> bool needs { Store, std.sys.Clock } {
+    if g.bytes.len() == 0 { return true }
+    let done = try Store.add(g.bytes, Delivery { kind: KIND_SYSLOG, now: std.time.wall_ns() })
+    // What can't be read now can't be read later either.
+    if done is .Err(e) && e.status == 503 { return false }
+    g.bytes.clear()
+    true
+}
+
+pub fn take_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16) needs { Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    listen_syslog(stop, open, port) catch { e => std.sys.Stdio.eprintln("Syslog on port $port stopped: ${std.text.show(e.kind)}") }
+}
+
+priv fn listen_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16) needs { Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let addr = if open { std.sys.SocketAddr.unspecified(port) } else { std.sys.SocketAddr.localhost(port) }
+    let udp = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move udp)
+    std.sys.Net.bind(udp, addr)?
+    std.sys.Net.set_nonblocking(udp, true)?
+    let tcp = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move tcp)
+    std.sys.Net.set_nonblocking(tcp, true)?
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, udp.borrow(), std.sys.Token { raw: UDP }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poll, tcp.borrow(), std.sys.Token { raw: TCP }, std.sys.Interest.of(.Readable))?
+    let inbox: Map<i32, std.bytes.Bytes> = Map.new()
+    let g = Gathered {}
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let piece = std.bytes.Bytes.with_capacity(70_000)
+    while !stop.load(.Relaxed) {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(100_000_000))?
+        for ev in ready {
+            if ev.token.raw == UDP {
+                // Each packet is a message.
+                for _ in 0..2000u64 {
+                    piece.clear()
+                    let got: Option<std.sys.DatagramInfo> = try std.sys.Net.recv_from(udp, mut piece, 65_536)
+                    if got is .None { break }
+                    push_message(mut g.bytes, piece)
+                }
+            } else if ev.token.raw == TCP {
+                loop {
+                    let next: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(tcp)
+                    let .Some(client) = move next else { break }
+                    if inbox.len() >= MOST_SENDERS {
+                        std.sys.Net.close_quiet(move client)
+                        continue
+                    }
+                    let fd = std.os.into_raw(move client)
+                    std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() + FIRST }, std.sys.Interest.of(.Readable)) ?? ()
+                    inbox.insert(fd, std.bytes.Bytes.new())
+                }
+            } else {
+                let fd = (ev.token.raw - FIRST).to_i32()
+                let .Some(b) = inbox.remove(fd) else { continue }
+                let f = std.os.from_raw(fd)
+                let got = try std.sys.Net.recv_upto(f, mut b, 262_144)
+                let over = match got { .Ok(n) => n == 0, .Err(e) => !(e.kind is .WouldBlock) }
+                if over { b.push_byte('\n') }
+                let done = cut_messages(b, mut g.bytes)
+                b.consume(done)
+                if over {
+                    std.sys.Poll.deregister(mut poll, fd) ?? ()
+                    std.sys.Net.close_quiet(move f)
+                } else {
+                    let _ = std.os.into_raw(move f)
+                    inbox.insert(fd, move b)
+                }
+            }
+        }
+        if g.bytes.len() == 0 {
+            g.since = std.perf.now_ns()
+            continue
+        }
+        if g.bytes.len() >= GATHER_BYTES || std.perf.now_ns() - g.since >= GATHER_NS {
+            while !g.pass() && !stop.load(.Relaxed) { std.tasks.sleep(std.time.millis(500)) ?? break }
+            g.since = std.perf.now_ns()
+        }
+    }
+    let _ = g.pass()
+    inbox.for_each({ fd, _ => std.sys.Net.close_quiet(move std.os.from_raw(fd)) })
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Files that get longer
+
+/// How far a file was read, and which file it was: after a rotation, another one has its name.
+@derive(std.Json)
+priv struct Read { path: str = "", inode: u64 = 0, at: u64 = 0 }
+
+priv fn note_path(dir: str, path: str) -> str { "$dir/follow/${std.enc.hex_str(std.hash.blake3(path))[..16]}.json" }
+
+/// Takes the lines that are added to a file. The first time it begins at the end, and after a restart where it was.
+pub fn follow_file(stop: std.sync.Atomic<bool>, dir: str, path: str, about: str) needs { Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Fs.make_dir_all("$dir/follow") ?? ()
+    let note = note_path(dir, path)
+    let seen: Option<Read> = try std.json.decode<Read>(std.text.from_utf8_lossy(std.sys.Fs.read(note) ?? []))
+    let known = seen is .Some(_)
+    let r = Read { path: path.clone() }
+    if seen is .Some(x) { r = x.clone() }
+    while !stop.load(.Relaxed) {
+        let more: Option<bool> = try read_on(mut r, known, note, about)
+        known = true
+        if more != .Some(true) { std.tasks.sleep(std.time.millis(250)) ?? return }
+    }
+}
+
+/// Reads what is new, and says whether there may be more at once.
+priv fn read_on(mut r: Read, known: bool, note: str, about: str) -> bool needs { Store, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Refused } {
+    let fd = std.sys.Fs.open(r.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !known {
+        r.inode = st.inode
+        r.at = st.len
+        save_note(note, r)?
+        return false
+    }
+    // Another file has the name now. The end of the old one comes first, wherever that went.
+    if st.inode != r.inode && find_moved(r) is .Some(old) {
+        let was = Read { path: old, inode: r.inode, at: r.at }
+        if read_on(mut was, true, note, about)? || was.at > r.at {
+            r.at = was.at
+            save_note(note, r)?
+            return true
+        }
+    }
+    // Then the new one from its beginning. The same goes for one that was emptied.
+    if st.inode != r.inode || st.len < r.at {
+        r.inode = st.inode
+        r.at = 0
+    }
+    if st.len == r.at { return false }
+    let b = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, r.at, 4_000_000, mut b)?
+    let end = part_end(b, 0)
+    if end == 0 {
+        // A line without an end stays where it is, unless it is very long.
+        if b.len() < 4_000_000 { return false }
+        end = b.len()
+    }
+    let _ = Store.add(b.view_range(0, end), Delivery { kind: KIND_LINES, now: std.time.wall_ns(), extra: about.clone() })?
+    r.at += end
+    save_note(note, r)?
+    r.at < st.len
+}
+
+/// Where a file went that had this name before: next to it, with a longer name, such as `app.log.1`.
+priv fn find_moved(r: Read) -> Option<str> needs { std.sys.Fs } {
+    let name = last_name(r.path)
+    let dir = if r.path.len() > name.len() { r.path[..r.path.len() - name.len()].clone() } else { "." }
+    let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in list? {
+        if e.name == name || !e.name.starts_with(name) { continue }
+        let path = std.path.join(dir, e.name)
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        if st is .Some(x) && x.inode == r.inode && x.len > r.at { return .Some(path) }
+    }
+    .None
+}
+
+priv fn save_note(note: str, r: Read) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(note, std.json.encode(r))? }
+
+priv fn cut_all(s: str) -> (Vec<str>, u64) {
+    let out: Vec<u8> = []
+    let done = cut_messages(s, mut out)
+    let list: Vec<str> = []
+    let at: u64 = 0
+    while at < out.len() {
+        let len = read_len(out, mut at)
+        list.push(std.text.from_utf8_lossy(out.view_range(at, at + len)))
+        at += len
+    }
+    (list, done)
+}
+
+test "messages of syslog, with and without their length" {
+    assert cut_all("<1>a\n<2>b\r\n<3>c") == (["<1>a", "<2>b"], 11)
+    assert cut_all("5 <1>a\n4 <2>b") == (["<1>a", "<2>b"], 13)
+    assert cut_all("9 <1>a").1 == 0 && cut_all("9").1 == 0 && cut_all("9 ").1 == 0
+    assert cut_all("12 monkeys\n2026-12-31 x\n") == (["12 monkeys", "2026-12-31 x"], 24)
+}
+
+test "a file is followed over a restart and a rotation" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("follow")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let log = "$dir/app.log"
+        std.sys.write_text(log, "old line\n")?
+        provide { Store.Disk("$dir/data") } {
+            let r = Read { path: log.clone() }
+            let note = "$dir/note"
+            assert !read_on(mut r, false, note, "")? && Store.totals().lines == 0
+            let _ = append(log, "new line\nhalf", false)?
+            assert read_on(mut r, true, note, "service=x")? && Store.totals().lines == 1
+            assert !read_on(mut r, true, note, "")? && r.at == 18
+            // The log is rotated after one more line: a new file has the name, and the end of the old one still counts.
+            let _ = append(log, " a line, and whole\n", false)?
+            std.sys.Fs.rename(log, "$log.1")?
+            std.sys.write_text(log, "a\nb\n")?
+            assert read_on(mut r, true, note, "")? && Store.totals().lines == 2
+            let _ = read_on(mut r, true, note, "")?
+            assert Store.totals().lines == 4
+            let back = std.json.decode<Read>(std.sys.Fs.read_text(note)?)?
+            assert back.at == 4 && back.path == log
+        }
+    }
+}

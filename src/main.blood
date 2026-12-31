@@ -23,6 +23,7 @@ const HELP: str = "Bloodsaw keeps the logs of your servers, and finds things in 
   --source NAME     what wrote them, such as nginx
   --host NAME       the machine they are from
   --tags LIST       such as env:prod,team:web
+  --time-field NAME the field of JSON lines that says when they were written, if Bloodsaw doesn't know it
 
   --from TIME       for find: 2026-12-31T10:00:00Z, or now-1h. A day ago if you leave it out
   --to TIME         now if you leave it out
@@ -50,6 +51,7 @@ pub struct Options {
     pub source: str = ""
     pub host: str = ""
     pub tags: str = ""
+    pub time_field: str = ""
     pub from: str = "now-1d"
     pub to: str = "now"
     pub lines: u64 = 100
@@ -100,6 +102,7 @@ priv fn read_options(args: Vec<str>, port: str, data: str) -> Options fails { Us
             "--source" => o.source = v.clone()
             "--host" => o.host = v.clone()
             "--tags" => o.tags = v.clone()
+            "--time-field" => o.time_field = v.clone()
             "--from" => o.from = v.clone()
             "--to" => o.to = v.clone()
             "--by" => o.by.push(v.clone())
@@ -246,7 +249,13 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks, Volume, http.Cl
         scope {
             // One door for every core. A sender may take any of them. The first has no door, and tidies up.
             // The second watches the alerts, and may have to wait for a webhook.
-            let crew = fork { std.tasks.run_workers(doors + 1, { i => if i == 0 { look_after(stop, o) } else if i == 1 { watch(stop) } else { hold_door(listener, how, stop) } }) }
+            let crew = fork {
+                std.tasks.run_workers(doors + 2 + o.follow.len(), { i =>
+                    if i == 0 { look_after(stop, o) } else if i == 1 { watch(stop) } else if i == 2 { if o.syslog > 0 { take_syslog(stop, o.public_, o.syslog.to_u16()) } } else if i < 3 + o.follow.len() {
+                        follow_file(stop, o.data, o.follow[i - 3], about_files(o, last_name(o.follow[i - 3])))
+                    } else { hold_door(listener, how, stop) }
+                })
+            }
             provide { Front } { http.serve_on_signals(listener, signals, how, { _ => .Continue }) ?? () }
             stop.store(true, .Relaxed)
             let _ = crew.join_ok()
@@ -326,7 +335,7 @@ priv fn make_room(o: Options, today: i64) needs { Store, Volume } {
 /// What the options say about lines from files, as an address would.
 priv fn about_files(o: Options, file: str) -> str {
     let out = "file=${encode(file)}"
-    for (name, value) in [("service", o.service.clone()), ("ddsource", o.source.clone()), ("hostname", o.host.clone()), ("ddtags", o.tags.clone())] { if value.len() > 0 { out.push("&$name=${encode(value)}") } }
+    for (name, value) in [("service", o.service.clone()), ("ddsource", o.source.clone()), ("hostname", o.host.clone()), ("ddtags", o.tags.clone()), ("time_field", o.time_field.clone())] { if value.len() > 0 { out.push("&$name=${encode(value)}") } }
     out
 }
 
@@ -420,7 +429,7 @@ priv fn read_piece(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u
 
 /// Where a part ends that begins here: after at most as many lines as fit in a table, and not in the middle of one.
 @overflow(wrap)
-priv fn part_end(b: [u8], from: u64) -> u64 {
+pub fn part_end(b: [u8], from: u64) -> u64 {
     let most = std.num.min(b.len(), from + 48_000_000)
     let at = from
     for _ in 0..FULL_ROWS {

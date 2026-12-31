@@ -214,13 +214,15 @@ let tab = 'Datadog Agent';
 function setupPage(main) {
   ++turn; const home = status.home, host = home.replace(/^https?:\/\//, ''), key = status.send_key, plainHttp = home.startsWith('http:'), code = text => { const p = h('pre', {}, h('code', {}, text)); p.append(h('button', { type: 'button', onclick: e => { navigator.clipboard.writeText(text); e.target.textContent = 'Copied'; } }, 'Copy')); return p; };
   const ways = {
-    'Datadog Agent': ['Change these lines in datadog.yaml, and restart the Agent. Everything else stays as it is' + (key ? ', also your API key, if you start Bloodsaw with that one as BLOODSAW_SEND_KEY.' : ', also your API key.'), `logs_enabled: true\nlogs_config:\n  logs_dd_url: "${host}"\n  use_http: true${plainHttp ? '\n  logs_no_ssl: true' : ''}`],
+    'Datadog Agent': ['Change these lines in datadog.yaml, and restart the Agent. Everything else stays as it is' + (key ? ', also your API key, if you start Bloodsaw with that one as BLOODSAW_SEND_KEY.' : ', also your API key.'), `logs_enabled: true\nlogs_config:\n  logs_dd_url: "${host}"\n  use_http: true${plainHttp ? '\n  logs_no_ssl: true' : ''}
+  # Puts the Agent's own tags on every line. Datadog does that by itself.
+  expected_tags_duration: 87600h`],
     OpenTelemetry: ['In the Collector, add an exporter and use it for logs.', `exporters:\n  otlphttp/bloodsaw:\n    logs_endpoint: ${home}/v1/logs${key ? `\n    headers:\n      Authorization: "Bearer ${key}"` : ''}\n\nservice:\n  pipelines:\n    logs:\n      exporters: [otlphttp/bloodsaw]`],
     Filebeat: ['Bloodsaw answers as Elasticsearch does.', `output.elasticsearch:\n  hosts: ["${home}/elastic"]${key ? `\n  username: "bloodsaw"\n  password: "${key}"` : ''}\nsetup.ilm.enabled: false\nsetup.template.enabled: false`],
     'Fluent Bit': ['', `[OUTPUT]\n    Name            es\n    Match           *\n    Host            ${host.split(':')[0]}\n    Port            ${host.split(':')[1] ?? (plainHttp ? 80 : 443)}\n    Path            /elastic\n    Suppress_Type_Name On${key ? `\n    HTTP_User       bloodsaw\n    HTTP_Passwd     ${key}` : ''}`],
     Vector: ['', `[sinks.bloodsaw]\ntype = "elasticsearch"\ninputs = ["your_logs"]\nendpoints = ["${home}/elastic"]\napi_version = "v8"\nhealthcheck.enabled = false${key ? `\nauth.strategy = "basic"\nauth.user = "bloodsaw"\nauth.password = "${key}"` : ''}`],
     'Promtail, Alloy': ['Whatever sends to Loki only needs another address.', `clients:\n  - url: ${home}/loki/api/v1/push${key ? `\n    basic_auth:\n      username: bloodsaw\n      password: ${key}` : ''}`],
-    Splunk: ['Programs with Splunk’s HTTP Event Collector, such as Docker, use this address and token.', `docker run --log-driver=splunk \\\n  --log-opt splunk-url=${home} \\\n  --log-opt splunk-token=${key || 'anything'} \\\n  --log-opt splunk-format=raw your-image`],
+    Splunk: ['Programs with Splunk’s HTTP Event Collector, such as Docker, use this address and token.', `docker run --log-driver=splunk \\\n  --log-opt splunk-url=${home} \\\n  --log-opt splunk-token=${key || 'anything'} \\\n  --log-opt splunk-format=json --log-opt tag={{.Name}} your-image`],
     'syslog': ['Start Bloodsaw with --syslog 5514. This is for rsyslog:', `*.* action(type="omfwd" target="${host.split(':')[0]}" port="5514" protocol="tcp")`],
     'Files and curl': ['One line for each event, as text or as JSON.', `curl "${home}/lines?service=web"${key ? ` -H "Authorization: Bearer ${key}"` : ''} --data-binary @app.log`],
   };

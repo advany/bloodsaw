@@ -48,9 +48,9 @@ pub fn read_delivery(mut t: Table, body: [u8], d: Delivery) fails { Refused } {
     if d.packed != PACKED_NONE { if !unpack(body, d.packed, mut open) { fail wrong("The body can't be unpacked") } }
     let b: [u8] = if d.packed != PACKED_NONE { open } else { body }
     t.raw += b.len()
-    // Protobuf isn't text, but the texts in it are.
+    // Protobuf isn't text, but the texts in it are. The same goes for lengths in front of messages.
     let clean: Vec<u8> = []
-    if d.kind != KIND_OTLP && d.kind != KIND_LOKI && !std.bytes.is_valid_utf8(b) {
+    if d.kind != KIND_OTLP && d.kind != KIND_LOKI && d.kind != KIND_SYSLOG && !std.bytes.is_valid_utf8(b) {
         clean.push_str(std.text.from_utf8_lossy(b))
         b = clean
     }
@@ -161,6 +161,8 @@ priv fn read_lines(mut t: Table, mut line: Draft, b: [u8], extra: str) fails { R
     if source.len() == 0 { source = param(extra, "sourcetype") }
     if host.len() == 0 { host = param(extra, "host") }
     line.look_for_time = true
+    let field = param(extra, "time_field")
+    if field.len() > 0 { line.time_field = if field.starts_with("@") { field.clone() } else { "@$field" } }
     let start = t.rows()
     let last = line.now
     let known = false
@@ -735,7 +737,7 @@ priv fn read_splunk(mut t: Table, mut line: Draft, b: [u8], extra: str) fails { 
                 if time_of_digits(v) is .Some(ts) { line.sender_time(mut t, ts) }
             } else if known == 6 {
                 has = true
-                if kind is .Str { line.message(mut t, p.read_str_bytes(mut text)?) } else if kind is .Object { line.object(mut t, mut p, 0)? } else { line.message(mut t, p.read_raw()?) }
+                if kind is .Str { line.message(mut t, p.read_str_bytes(mut text)?) } else if kind is .Object { splunk_event(mut t, mut line, mut p)? } else { line.message(mut t, p.read_raw()?) }
             } else if known == 7 && kind is .Object { line.object(mut t, mut p, 0)? } else if known >= 2 && known <= 5 && kind is .Str {
                 let v = p.read_str_bytes(mut text)?
                 match known {
@@ -753,18 +755,34 @@ priv fn read_splunk(mut t: Table, mut line: Draft, b: [u8], extra: str) fails { 
     }
 }
 
+/// An event that is an object. Docker puts the line in it as `line`, which is a text or an object itself.
+priv fn splunk_event(mut t: Table, mut line: Draft, mut p: std.json.Pull) fails { std.json.Bad } {
+    let key = std.bytes.Bytes.new()
+    let text = std.bytes.Bytes.new()
+    p.enter_object()?
+    while p.next_field_key_bytes(mut key)? is .Some(name) {
+        let kind = p.peek_kind()?
+        let is_line = std.bytes.eq(name, "line")
+        if is_line && kind is .Str { line.message(mut t, p.read_str_bytes(mut text)?) } else if is_line && kind is .Object { line.object(mut t, mut p, 0)? } else {
+            let own = name.to_vec()
+            line.any_field(mut t, own, mut p)?
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Syslog
 
 const FACILITIES: [str; 24] = ["kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp", "ntp", "audit", "alert", "clock", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"]
 
 priv fn read_syslog(mut t: Table, mut line: Draft, b: [u8]) fails { Refused } {
+    let scratch: Vec<u8> = []
     let at: u64 = 0
     while at < b.len() {
         let len = read_len(b, mut at)
         let end = std.num.min(at + len, b.len())
         begin(mut t, mut line)?
-        syslog_line(mut t, mut line, std.bytes.trim_ascii_end(b[at..end]))
+        syslog_line(mut t, mut line, clean_text(std.bytes.trim_ascii_end(b[at..end]), mut scratch))
         line.finish(mut t)
         at = end
     }
@@ -919,14 +937,17 @@ test "Elasticsearch, Splunk and syslog" {
     assert lines_from(KIND_BULK, bulk, "") == ["@log.level=warn host=h message=hi status=warn", "message=two status=info"]
     assert lines_from(KIND_BULK, "{\"message\":\n", "")[0].starts_with("400")
     assert lines_from(KIND_SPLUNK, "{\"time\":1798711000.5,\"host\":\"h\",\"sourcetype\":\"st\",\"event\":\"text\",\"fields\":{\"a\":\"b\"}}{\"event\":{\"message\":\"m\",\"n\":1}}", "") == ["@a=b host=h message=text source=st status=info", "@n=1# message=m status=info"]
+    assert lines_from(KIND_SPLUNK, "{\"event\":{\"line\":{\"level\":\"warn\",\"msg\":\"x\"},\"tag\":\"box\"}}", "") == ["@level=warn @tag=box message=x status=warn"]
     assert lines_from(KIND_SPLUNK, "{\"time\":1}", "")[0] == "400: Event field is required"
 
     let body: Vec<u8> = []
-    for m in ["<34>1 2003-10-11T22:14:15.003Z host su 12 ID47 [x@1 a=\"b\\\"c\" d=\"e\"] 'su root' failed", "<34>Oct 11 22:14:15 mymachine su: 'su root' failed", "<30>Dec 31 10:00:00 docker[9]: hello", "<14>just text", "no head"] {
+    // A long one, so that its length isn't UTF-8.
+    for m in ["<14>${"long ".repeat(40)}", "<34>1 2003-10-11T22:14:15.003Z host su 12 ID47 [x@1 a=\"b\\\"c\" d=\"e\"] 'su root' failed", "<34>Oct 11 22:14:15 mymachine su: 'su root' failed", "<30>Dec 31 10:00:00 docker[9]: hello", "<14>just text", "no head"] {
         push_len(mut body, m.len())
         body.push_str(m)
     }
     assert lines_from(KIND_SYSLOG, body, "") == [
+        "@syslog.facility=user message=${"long ".repeat(39)}long status=info",
         "@syslog.facility=auth @syslog.msgid=ID47 @syslog.procid=12 @x@1.a=b\"c @x@1.d=e host=host message='su root' failed service=su status=critical",
         "@syslog.facility=auth host=mymachine message='su root' failed service=su status=critical",
         "@syslog.facility=daemon @syslog.procid=9 message=hello service=docker status=info", "@syslog.facility=user message=just text status=info", "message=no head status=info"

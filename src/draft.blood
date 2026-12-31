@@ -37,8 +37,12 @@ pub struct Draft {
     priv status: str = ""
     priv said: str = ""
     priv timed: bool = false
+    /// The line says it to the second, and the sender may know better.
+    priv coarse: bool = false
     /// Whether the text may say when it was written, because nothing else does.
     pub look_for_time: bool = false
+    /// The name of the field that says when the line was written, if somebody told, with its @.
+    pub time_field: str = ""
     /// Fields that found no column, because there are so many different ones.
     priv more: std.bytes.Bytes = std.bytes.Bytes.new()
     priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -56,6 +60,7 @@ pub fn Draft.start(mut d: Draft, mut t: Table) {
     d.status = ""
     d.said = ""
     d.timed = false
+    d.coarse = false
     d.more.clear()
 }
 
@@ -82,7 +87,9 @@ pub fn Draft.time(mut d: Draft, mut t: Table, ts: i64) {
 
 /// When the sender says it was written. A time in the line itself goes before that.
 pub fn Draft.sender_time(mut d: Draft, mut t: Table, ts: i64) {
-    if d.timed || ts > d.now + DAY_NS || ts < 0 { return }
+    if ts > d.now + DAY_NS || ts < 0 { return }
+    let was = t.ts[t.ts.len() - 1]
+    if d.timed && !(d.coarse && ts >= was && ts < was + SECOND) { return }
     t.ts[t.ts.len() - 1] = ts
 }
 
@@ -205,6 +212,7 @@ priv fn Draft.value(mut d: Draft, mut t: Table, tag: u8, text: [u8]) {
     }
     d.prev = col
     let role = t.cols[col].role
+    if d.time_field.len() > 0 && !d.timed && t.cols[col].key == d.time_field && parse_time(text, d.now) is .Some(ts) { d.time(mut t, ts) }
     if role != .Keep && d.known(mut t, role, tag, text) { return }
     t.put(col, tag, text)
 }
@@ -456,9 +464,11 @@ priv fn Draft.access_line(mut d: Draft, mut t: Table, s: [u8]) -> bool {
             if y > z + 3 && s[z + 3] != '-' { d.field(mut t, "http.useragent", TAG_STR, s[z + 3..y]) }
         }
     }
-    // The sender may know it to the millisecond.
-    let said = t.ts[t.ts.len() - 1]
-    if !d.timed && (said < time.ts || said >= time.ts + SECOND) { d.time(mut t, time.ts) }
+    let sent = t.ts[t.ts.len() - 1]
+    if !d.timed && (sent < time.ts || sent >= time.ts + SECOND) {
+        d.time(mut t, time.ts)
+        d.coarse = true
+    }
     if d.status.len() == 0 { d.status = if code[0] == '5' { "error" } else if code[0] == '4' { "warn" } else { "info" } }
     true
 }
