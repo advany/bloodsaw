@@ -1,0 +1,19 @@
+/// How much room there is on a disk. Blood's own library can't say that yet, so this asks the system.
+namespace bloodsaw
+
+pub shareable extern service Volume {
+    fn statvfs(path: std.ffi.CStr, @ptr mut out: [u8]) -> i32 = "statvfs"
+}
+
+/// How many bytes programs can still write where this folder is, or nothing if the system doesn't say.
+pub fn free_bytes(dir: str) -> Option<u64> needs { Volume } {
+    provide { std.mem.Arena } {
+        let path: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(dir)
+        let .Some(p) = path else { return .None }
+        let out: [u8; 256] = [0; 256]
+        if Volume.statvfs(p, mut out) != 0 { return .None }
+        // Block size, size of a unit, and then how many units: with 4 bytes each on a Mac, and 8 on Linux.
+        let unit = std.bytes.load_u64_le(out, 8)
+        if std.os.target() is .MacOs { .Some(unit * std.bytes.load_u32_le(out, 24).to_u64()) } else { .Some(unit * std.bytes.load_u64_le(out, 32)) }
+    }
+}

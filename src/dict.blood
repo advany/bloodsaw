@@ -1,0 +1,104 @@
+/// The values that one column has seen, each stored once. A line keeps only the number of its value, so a question about
+/// a value is asked once for each value and not once for each line. In a split column these are patterns.
+namespace bloodsaw
+
+/// What a stored value is. It is the first byte of every entry.
+pub const TAG_STR: u8 = 's'
+pub const TAG_NUM: u8 = 'n'
+pub const TAG_BOOL: u8 = 'b'
+pub const TAG_JSON: u8 = 'j'
+
+pub struct Dict {
+    pub bytes: Vec<u8> = []
+    pub ends: Vec<u32> = []
+    priv hashes: Vec<u32> = []
+    priv slots: Vec<u32> = []
+}
+
+/// How many different values there are. Their codes are 1 to `len`; 0 means "no value".
+@inline
+pub fn Dict.len(d: Dict) -> u64 { d.ends.len() }
+
+/// The tag and text of the value with this code.
+@inline
+pub fn Dict.entry(d: Dict, code: u64) -> [u8] from { d } {
+    let from = if code <= 1 { 0 } else { d.ends[code - 2].to_u64() }
+    d.bytes.view_range(from, d.ends[code - 1].to_u64())
+}
+
+@overflow(wrap)
+priv fn hash_entry(entry: [u8]) -> u32 { (std.hash.wyhash(entry, 0x10c) >> 32).to_u32() }
+
+/// The code of a value, which is stored first if it is new. The entry starts with its tag.
+@overflow(wrap)
+pub fn Dict.intern(mut d: Dict, entry: [u8]) -> u32 {
+    if d.ends.len() * 2 >= d.slots.len() { d.grow() }
+    let h = hash_entry(entry)
+    let mask = d.slots.len() - 1
+    let at = h.to_u64() & mask
+    while d.slots[at] != 0 {
+        let code = d.slots[at]
+        if d.hashes[code.to_u64() - 1] == h && std.bytes.eq(d.entry(code.to_u64()), entry) { return code }
+        at = (at + 1) & mask
+    }
+    d.bytes.push_bytes(entry)
+    d.ends.push(d.bytes.len().to_u32())
+    d.hashes.push(h)
+    let code = d.ends.len().to_u32()
+    d.slots[at] = code
+    code
+}
+
+/// The code of a value that is there already, or 0. One that was read from a file has no table to look in.
+@overflow(wrap)
+pub fn Dict.find(d: Dict, entry: [u8]) -> u32 {
+    if d.slots.len() == 0 {
+        for code in 1..=d.ends.len() { if std.bytes.eq(d.entry(code), entry) { return code.to_u32() } }
+        return 0
+    }
+    let h = hash_entry(entry)
+    let mask = d.slots.len() - 1
+    let at = h.to_u64() & mask
+    while d.slots[at] != 0 {
+        let code = d.slots[at]
+        if d.hashes[code.to_u64() - 1] == h && std.bytes.eq(d.entry(code.to_u64()), entry) { return code }
+        at = (at + 1) & mask
+    }
+    0
+}
+
+/// Forgets the values after the first `n`.
+pub fn Dict.cut(mut d: Dict, n: u64) {
+    if n >= d.ends.len() { return }
+    d.bytes.truncate(if n == 0 { 0 } else { d.ends[n - 1].to_u64() })
+    d.ends.truncate(n)
+    d.hashes.truncate(n)
+    d.index(d.slots.len())
+}
+
+priv fn Dict.grow(mut d: Dict) { d.index(if d.slots.len() == 0 { 16 } else { d.slots.len() * 4 }) }
+
+/// Makes the table that finds values, with room for `n` numbers.
+@overflow(wrap)
+priv fn Dict.index(mut d: Dict, n: u64) {
+    let slots: Vec<u32> = Vec.filled(n, 0)
+    let mask = n - 1
+    for i in 0..d.hashes.len() {
+        let at = d.hashes[i].to_u64() & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = (i + 1).to_u32()
+    }
+    d.slots = slots
+}
+
+test "a value gets one code, and a tag keeps 1 and \"1\" apart" {
+    let d = Dict {}
+    for i in 0..1000u64 { assert d.intern("sv$i").to_u64() == i + 1 }
+    assert d.intern("sv41") == 42 && d.find("sv41") == 42 && d.find("sv1000") == 0
+    assert d.intern("n1") != d.intern("s1")
+    assert d.len() == 1002
+    d.cut(10)
+    assert d.find("sv9") == 10 && d.find("sv10") == 0 && d.intern("snew") == 11
+    let read = Dict { bytes: d.bytes.clone(), ends: d.ends.clone() }
+    assert read.find("snew") == 11 && read.find("s?") == 0
+}

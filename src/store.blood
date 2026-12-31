@@ -1,0 +1,556 @@
+/// Where lines live. A request is added to a table in memory and to a log on disk. A full table becomes a block at the end
+/// of a file of that day, and its log goes away. After a crash, the logs say what was in memory.
+///
+///     logs/03-17.log              what is in a table now
+///     days/2026-12-31/03.saw      the blocks of a day, one after another
+namespace bloodsaw
+
+/// There are this many tables. A request takes the first that is free, so the others only fill up when many come at once.
+pub const SHARDS: u64 = 16
+/// A log of this size closes its table, so that a restart never has to read more.
+const LOG_BYTES: u64 = 128_000_000
+/// A table that gets nothing for this many seconds gives its memory back, if a block is worth it.
+const QUIET: u64 = 60
+const QUIET_ROWS: u64 = 10_000
+/// A table is closed after this many seconds in any case.
+const OLD: u64 = 3_600
+
+/// Why something wasn't taken, with the status that tells a sender what to do.
+pub struct Refused { pub status: u16, pub why: str }
+
+/// A request with lines, as it came in. The same is in the log, and is read again after a crash.
+pub struct Delivery {
+    /// Which program speaks. See `intake.blood`.
+    pub kind: u8
+    /// How the body is packed.
+    pub packed: u8 = 0
+    /// When it came, in nanoseconds since 1970.
+    pub now: i64
+    /// What the address and the heads say about the lines.
+    pub extra: str = ""
+}
+
+pub struct Totals {
+    pub lines: u64 = 0
+    /// Bytes on the disk, and what the lines were when they came.
+    pub bytes: u64 = 0
+    pub raw: u64 = 0
+    pub blocks: u64 = 0
+    pub first: i64 = 0
+    pub last: i64 = 0
+    /// Lines that weren't taken because the disk is full, since the start.
+    pub refused: u64 = 0
+    pub full: bool = false
+}
+
+/// A block, and the file it is in.
+@derive(Copy)
+pub struct BlockRef { pub day: i64, pub info: BlockInfo }
+
+pub shareable service Store {
+    /// Adds the lines of a request, all or none, and returns how many there are.
+    fn add(body: [u8], d: Delivery) -> u64 fails { Refused }
+    /// Answers a question for a table in memory. Nobody can add to it meanwhile. Returns which of its blocks it will be, and
+    /// how many lines it has.
+    fn visit(q: Question, mut s: State, shard: u64) -> (u64, u64)
+    /// The fields that lines in memory have, with how many lines have each, and how many values there are.
+    fn fields(mut all: Map<str, (u64, u64)>) -> Vec<u64>
+    /// The blocks that have lines between two times. `gens` says which tables were seen in memory: later ones are left out.
+    fn blocks(from: i64, to: i64, gens: Vec<u64>) -> Vec<BlockRef>
+    fn path_of(b: BlockRef) -> str
+    /// Numbers for this many blocks that are made elsewhere, from files. Returns the first.
+    fn reserve(n: u64) -> u64
+    /// Adds such a block.
+    fn put_block(bytes: Vec<u8>, info: BlockInfo, now: i64) fails { std.sys.IoError }
+    /// Puts what came in on the disk for good. The server does this every second.
+    fn sync() fails { std.sys.IoError }
+    /// Closes tables that are quiet or old. The server asks this every second as well.
+    fn rest(now: i64) fails { std.sys.IoError }
+    /// Closes every table that has lines.
+    fn flush(now: i64) fails { std.sys.IoError }
+    /// Forgets the days before this one. Returns how many there were.
+    fn forget(before: i64) -> u64 fails { std.sys.IoError }
+    /// Forgets the oldest day, unless it is this one.
+    fn forget_oldest(today: i64) -> bool fails { std.sys.IoError }
+    /// With a full disk nothing more is taken.
+    fn set_full(full: bool)
+    fn totals() -> Totals
+}
+
+pub const DAY_NS: i64 = 86_400_000_000_000
+
+/// The day of a time, counted from 1970.
+@overflow(wrap)
+pub fn day_of(ts: i64) -> i64 { if ts >= 0 { ts / DAY_NS } else { (ts - DAY_NS + 1) / DAY_NS } }
+
+pub fn day_name(day: i64) -> str { std.time.format_date(std.time.civil_from_days(std.num.clamp(day, -100_000, 1_000_000))) }
+
+priv struct Shard {
+    table: Table
+    gen: u64 = 1
+    logged: u64 = 0
+    dirty: bool = false
+    /// Seconds since something came, and since the table was new.
+    quiet: u64 = 0
+    age: u64 = 0
+    tools: BlockTools = BlockTools {}
+}
+
+priv struct Tables {
+    dir: str
+    shards: Vec<std.sync.CachePadded<Mutex<Shard>>>
+    blocks: Mutex<Vec<BlockRef>>
+    /// The number of the next block that is made from a file.
+    imported: std.sync.Atomic<u64>
+    full: std.sync.Atomic<bool>
+    refused: std.sync.Atomic<u64>
+}
+
+priv fn Tables.with<R>(t: Tables, i: u64, f: (mut Shard) -> R from { f }) -> R {
+    let shards = t.shards.view_linear()
+    std.sync.Mutex.with(shards[i].value, f)
+}
+
+/// The same, unless someone is using it now.
+priv fn Tables.try_with<R>(t: Tables, i: u64, f: (mut Shard) -> R from { f }) -> Option<R> {
+    let shards = t.shards.view_linear()
+    std.sync.Mutex.try_with(shards[i].value, f)
+}
+
+priv fn drop_shards(move shards: Vec<std.sync.CachePadded<Mutex<Shard>>>) {
+    shards.drain_with { move p =>
+        let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move p))
+    }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn log_path(dir: str, shard: u64, gen: u64) -> str { "$dir/logs/${two(shard)}-$gen.log" }
+priv fn file_path(dir: str, day: i64, shard: u64) -> str { "$dir/days/${day_name(day)}/${two(shard)}.saw" }
+
+/// The table and generation in a name like `03-17.log`.
+priv fn parse_log_name(name: str) -> Option<(u64, u64)> {
+    let stem: Option<str> = try name.strip_suffix(".log")
+    let parts = (stem ?? return .None).split("-")
+    if parts.len() != 2 { return .None }
+    let shard: Option<u64> = try std.num.parse_u64(parts[0])
+    let gen: Option<u64> = try std.num.parse_u64(parts[1])
+    .Some((shard ?? return .None, gen ?? return .None))
+}
+
+priv fn parse_day(name: str) -> Option<i64> {
+    let d: Option<std.time.Date> = try std.time.parse_date(name)
+    .Some(std.time.days_from_civil(d ?? return .None))
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The log
+
+const LOG_HEAD: u64 = 20
+
+/// One request in the log: how long it is, a checksum, when it came, what kind it is, and the body as it came.
+priv fn log_record(body: [u8], d: Delivery) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(LOG_HEAD + d.extra.len() + body.len())
+    out.push_u32_le((d.extra.len() + body.len()).to_u32())
+    out.push_u32_le(0)
+    out.push_u64_le(d.now.to_u64())
+    out.push(d.kind)
+    out.push(d.packed)
+    out.push_u16_le(d.extra.len().to_u16())
+    out.push_str(d.extra)
+    out.push_bytes(body)
+    let sum = std.hash.crc32c(out.view_range(8, out.len()))
+    for i in 0..4u64 { out[4 + i] = (sum >> (i * 8).to_u32()).to_u8() }
+    out
+}
+
+/// Adds bytes to the end of a file, and returns where they begin. If that fails, the file is as it was: a piece of a write
+/// would hide what comes after it.
+priv fn append(path: str, bytes: [u8], sync: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let was = std.sys.Fs.size(fd)?
+    std.sys.Fs.write_all(fd, bytes) catch { e => {
+        std.sys.Fs.truncate(fd, was) ?? ()
+        fail e
+    } }
+    if sync { std.sys.Fs.sync(fd, .Ordered) catch { e => {
+        std.sys.Fs.truncate(fd, was) ?? ()
+        fail e
+    } } }
+    was
+}
+
+/// Reads a log back into the table. A record that was cut off by a crash ends it.
+priv fn Shard.replay(mut s: Shard, path: str, write: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = std.sys.Fs.read(path)?
+    let at: u64 = 0
+    while at + LOG_HEAD <= log.len() {
+        let end = at + LOG_HEAD + std.bytes.load_u32_le(log, at).to_u64()
+        if end > log.len() || std.hash.crc32c(log.view_range(at + 8, end)) != std.bytes.load_u32_le(log, at + 4) { break }
+        let extra = std.bytes.load_u16_le(log, at + 18).to_u64()
+        let from = at + LOG_HEAD
+        if from + extra > end { break }
+        let d = Delivery { kind: log[at + 16], packed: log[at + 17], now: std.bytes.load_u64_le(log, at + 8).to_i64(), extra: std.text.from_utf8_lossy(log.view_range(from, from + extra)) }
+        // It was read before, so it can be read again.
+        let _: Option<u64> = try take_in(mut s.table, log.view_range(from + extra, end), d)
+        at = end
+    }
+    if at < log.len() && write {
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, at)?
+    }
+    s.logged = at
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Adding
+
+/// Reads a request into a table, all of it or nothing.
+priv fn take_in(mut t: Table, body: [u8], d: Delivery) -> u64 fails { Refused } {
+    let before = t.mark()
+    let rows = t.rows()
+    let done = try read_delivery(mut t, body, d)
+    match done {
+        .Ok(_) => {
+            if t.rows() <= MAX_ROWS { return t.rows() - rows }
+            t.undo(before)
+            fail Refused { status: 413, why: TOO_MANY }
+        }
+        .Err(e) => {
+            t.undo(before)
+            fail e
+        }
+    }
+}
+
+/// What a request says that has more lines than fit in a table. If the table had lines, it may fit in the next one.
+pub const TOO_MANY: str = "One request can have at most 60,000 lines"
+
+/// What became of a request, and the blocks that were made on the way.
+priv struct Outcome { added: Result<u64, Refused>, made: Vec<BlockRef> = [] }
+
+priv fn disk_says(e: std.sys.IoError) -> Refused { Refused { status: 503, why: "The disk didn't take it: ${std.text.show(e.kind)}" } }
+
+priv fn Shard.add(mut s: Shard, t: Tables, i: u64, body: [u8], d: Delivery) -> Outcome needs { std.sys.Fs } {
+    let o = Outcome { added: try take_in(mut s.table, body, d) }
+    // It may only have been too much for what was left of this table.
+    if o.added is .Err(e) && e.why == TOO_MANY && s.table.rows() > 0 {
+        match try s.close(t.dir, i, day_of(d.now)) {
+            .Ok(b) => {
+                o.made.push(b)
+                o.added = try take_in(mut s.table, body, d)
+            }
+            .Err(e) => o.added = .Err(disk_says(e))
+        }
+    }
+    let .Ok(lines) = o.added else { return o }
+    if lines == 0 { return o }
+    let before = s.logged
+    match try append(log_path(t.dir, i, s.gen), log_record(body, d), false) {
+        .Ok(_) => s.logged = before + LOG_HEAD + d.extra.len() + body.len()
+        .Err(e) => {
+            // The sender hears that it wasn't taken, so it can't stay here either.
+            s.table.keep_first(s.table.rows() - lines)
+            o.added = .Err(disk_says(e))
+            return o
+        }
+    }
+    s.dirty = true
+    s.quiet = 0
+    if s.table.is_full() || s.logged >= LOG_BYTES {
+        // If the disk doesn't take it, the table stays, and is closed later.
+        let closed: Option<BlockRef> = try s.close(t.dir, i, day_of(d.now))
+        if closed is .Some(b) { o.made.push(b) }
+    }
+    o
+}
+
+/// Writes the table as a block, and starts an empty one.
+priv fn Shard.close(mut s: Shard, dir: str, i: u64, day: i64) -> BlockRef needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (bytes, info) = encode_block(s.table, i, s.gen, mut s.tools)
+    let path = file_path(dir, day, i)
+    std.sys.Fs.make_dir_all("$dir/days/${day_name(day)}")?
+    info.at = append(path, bytes, true)?
+    // From here on the block counts. If the log stays behind, the next start removes it.
+    std.sys.Fs.remove(log_path(dir, i, s.gen)) ?? ()
+    s.gen += 1
+    s.table = Table.new()
+    s.logged = 0
+    s.dirty = false
+    s.age = 0
+    BlockRef { day, info }
+}
+
+priv fn Tables.add(t: Tables, body: [u8], d: Delivery) -> u64 needs { std.sys.Fs } fails { Refused } {
+    if t.full.load(.Relaxed) {
+        let _ = t.refused.fetch_add(1, .Relaxed)
+        fail Refused { status: 503, why: "The disk is full, so Bloodsaw doesn't take more lines. Older days go first, but only today is left" }
+    }
+    let done: Option<Outcome> = .None
+    for i in 0..SHARDS {
+        done = t.try_with(i, { mut s => s.add(t, i, body, d) })
+        if done is .Some(_) { break }
+    }
+    // If all are busy, wait for one.
+    let any = std.hash.mix64(std.perf.now_ns()) % SHARDS
+    let o = match move done { .Some(o) => move o, .None => t.with(any, { mut s => s.add(t, any, body, d) }) }
+    if o.made.len() > 0 { t.blocks.with({ mut bs => for b in o.made { bs.push(b) } }) }
+    o.added?
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Opening a folder
+
+/// Finds the blocks in a file. What a crash left half written at the end is taken away.
+priv fn read_file(path: str, day: i64, write: bool, mut out: Vec<BlockRef>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: u64 = 0
+    let fd = std.sys.Fs.open(path, if write { .ReadWrite } else { .Read })?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let head = std.bytes.Bytes.new()
+    while at + HEAD <= size {
+        head.clear()
+        while head.len() < HEAD { if std.sys.Fs.read_at(fd, at + head.len(), HEAD - head.len(), mut head)? == 0 { break } }
+        let .Some(info) = read_head(head, at) else { break }
+        if at + info.len > size { break }
+        out.push(BlockRef { day, info })
+        at += info.len
+    }
+    if at < size && write { std.sys.Fs.truncate(fd, at)? }
+}
+
+/// Opens a folder. Without `write` it only looks, and leaves every file as it is.
+priv fn open_tables(dir: str, write: bool) -> Shared<Tables> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if write {
+        std.sys.Fs.make_dir_all("$dir/days")?
+        std.sys.Fs.make_dir_all("$dir/logs")?
+    }
+    let blocks: Vec<BlockRef> = []
+    let gens: Vec<u64> = Vec.filled(SHARDS, 1)
+    for d in std.sys.Fs.list("$dir/days")? {
+        let .Some(day) = parse_day(d.name) else { continue }
+        for f in std.sys.Fs.list("$dir/days/${d.name}")? { if f.name.ends_with(".saw") { read_file("$dir/days/${d.name}/${f.name}", day, write, mut blocks)? } }
+    }
+    for b in blocks { if b.info.shard < SHARDS && b.info.gen >= gens[b.info.shard] { gens[b.info.shard] = b.info.gen + 1 } }
+    let imported: u64 = 1
+    for b in blocks { if b.info.shard == SHARDS { imported = std.num.max(imported, b.info.gen + 1) } }
+    // The block before a log can be gone, with its day.
+    let logs: Vec<(u64, u64)> = []
+    for f in std.sys.Fs.list("$dir/logs")? {
+        let .Some((shard, gen)) = parse_log_name(f.name) else { continue }
+        if shard >= SHARDS { continue }
+        logs.push((shard, gen))
+        if gen > gens[shard] { gens[shard] = gen }
+    }
+    let shards: Vec<std.sync.CachePadded<Mutex<Shard>>> = Vec.with_capacity(SHARDS)
+    errdefer drop_shards(move shards)
+    for i in 0..SHARDS {
+        let s = Shard { table: Table.new(), gen: gens[i] }
+        if logs.contains((i, gens[i])) { s.replay(log_path(dir, i, s.gen), write)? }
+        shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(move s)))
+    }
+    // An older log was only waiting to be removed, because its lines are in a block. If that block isn't there, because it
+    // was half written, the log makes it again.
+    if write { for (shard, gen) in logs {
+        if gen >= gens[shard] { continue }
+        if blocks.any({ b => b.info.shard == shard && b.info.gen == gen }) {
+            std.sys.Fs.remove(log_path(dir, shard, gen))?
+            continue
+        }
+        let s = Shard { table: Table.new(), gen }
+        s.replay(log_path(dir, shard, gen), true)?
+        if s.table.rows() > 0 { blocks.push(s.close(dir, shard, day_of(std.time.wall_ns()))?) }
+    } }
+    std.sync.Shared.new(Tables { dir: dir.clone(), shards, blocks: std.sync.Mutex.new(move blocks), imported: std.sync.Atomic.new<u64>(imported), full: std.sync.Atomic.new<bool>(false), refused: std.sync.Atomic.new<u64>(0) })
+}
+
+priv fn close_tables(move t: Shared<Tables>) {
+    std.sync.Shared.release_with(move t) { move x =>
+        let Tables { shards, blocks, .. } = move x
+        drop_shards(move shards)
+        let _ = std.sync.Mutex.into_inner(move blocks)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// What the server does now and then
+
+priv fn Shard.sync(mut s: Shard, dir: str, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !s.dirty { return }
+    let fd = std.sys.Fs.open(log_path(dir, i, s.gen), .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Ordered)?
+    s.dirty = false
+}
+
+priv fn Tables.sync(t: Tables) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..SHARDS {
+        let done = t.with(i, { mut s => try s.sync(t.dir, i) })
+        done?
+    }
+}
+
+/// Closes the tables for which `all` is set, or that are quiet, old or full.
+priv fn Tables.close_some(t: Tables, now: i64, all: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..SHARDS {
+        let closed: Result<Option<BlockRef>, std.sys.IoError> = t.with(i, { mut s =>
+            s.quiet += 1
+            s.age = if s.table.rows() == 0 { 0 } else { s.age + 1 }
+            let due = s.quiet >= QUIET && s.table.rows() >= QUIET_ROWS || s.age >= OLD || s.table.is_full() || all
+            if s.table.rows() == 0 || !due { .Ok(.None) } else { match try s.close(t.dir, i, day_of(now)) { .Ok(b) => .Ok(.Some(b)), .Err(e) => .Err(e) } }
+        })
+        if closed? is .Some(b) { t.blocks.with({ mut bs => bs.push(b) }) }
+    }
+}
+
+/// Forgets days, and removes their folders.
+priv fn Tables.forget(t: Tables, before: i64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    t.blocks.with({ mut bs => bs.retain({ b => b.day >= before }) })
+    let n: u64 = 0
+    for d in std.sys.Fs.list("${t.dir}/days")? {
+        let .Some(day) = parse_day(d.name) else { continue }
+        if day >= before { continue }
+        std.sys.Fs.remove_tree("${t.dir}/days/${d.name}")?
+        n += 1
+    }
+    n
+}
+
+priv fn Tables.oldest(t: Tables) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let oldest: Option<i64> = .None
+    for d in std.sys.Fs.list("${t.dir}/days")? { if parse_day(d.name) is .Some(day) && day < (oldest ?? std.i64.MAX) { oldest = .Some(day) } }
+    oldest
+}
+
+priv fn Tables.look(t: Tables, from: i64, to: i64, gens: Vec<u64>) -> Vec<BlockRef> {
+    t.blocks.with({ bs =>
+        let out: Vec<BlockRef> = []
+        for b in bs { if b.info.max_ts >= from && b.info.min_ts < to && (b.info.shard >= gens.len() || b.info.gen < gens[b.info.shard]) { out.push(b) } }
+        out
+    })
+}
+
+/// Adds a block that was made elsewhere.
+priv fn Tables.put_block(t: Tables, bytes: Vec<u8>, info: BlockInfo, day: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${t.dir}/days/${day_name(day)}")?
+    let b = BlockRef { day, info }
+    b.info.at = append(file_path(t.dir, day, info.shard), bytes, false)?
+    t.blocks.with({ mut bs => bs.push(b) })
+}
+
+priv fn Tables.visit(t: Tables, q: Question, mut into: State, shard: u64) -> (u64, u64) {
+    t.with(shard, { mut s =>
+        q.visit_table(mut s.table, mut into, shard, s.gen)
+        (s.gen, s.table.rows())
+    })
+}
+
+priv fn Tables.fields(t: Tables, mut all: Map<str, (u64, u64)>) -> Vec<u64> {
+    let gens: Vec<u64> = []
+    for i in 0..SHARDS {
+        gens.push(t.with(i, { s =>
+            for c in s.table.cols {
+                let n: u64 = 0
+                for code in c.codes { if code != 0 { n += 1 } }
+                if n > 0 { note_field(mut all, c.key, n, c.dict.len()) }
+            }
+            s.gen
+        }))
+    }
+    gens
+}
+
+priv fn Tables.totals(t: Tables) -> Totals {
+    let sum = Totals { first: std.i64.MAX, last: std.i64.MIN, refused: t.refused.load(.Relaxed), full: t.full.load(.Relaxed) }
+    t.blocks.with({ bs => for b in bs {
+        sum.lines += b.info.rows
+        sum.bytes += b.info.len
+        sum.raw += b.info.raw
+        sum.blocks += 1
+        sum.first = std.num.min(sum.first, b.info.min_ts)
+        sum.last = std.num.max(sum.last, b.info.max_ts)
+    } })
+    for i in 0..SHARDS {
+        t.with(i, { s =>
+            sum.lines += s.table.rows()
+            sum.bytes += s.logged
+            sum.raw += s.table.raw
+            for ts in s.table.ts {
+                sum.first = std.num.min(sum.first, ts)
+                sum.last = std.num.max(sum.last, ts)
+            }
+        })
+    }
+    if sum.lines == 0 {
+        sum.first = 0
+        sum.last = 0
+    }
+    sum
+}
+
+/// Keeps everything in one folder.
+pub layer Store.Disk(move dir: str): Store needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let tables: Shared<Tables> = open_tables(dir, true)?
+    defer close_tables(move tables)
+
+    fn add(body: [u8], d: Delivery) -> u64 fails { Refused } {
+        let done = std.sync.Shared.with(tables, { t => try t.add(body, d) })
+        done?
+    }
+    fn visit(q: Question, mut s: State, shard: u64) -> (u64, u64) { std.sync.Shared.with(tables, { t => t.visit(q, mut s, shard) }) }
+    fn fields(mut all: Map<str, (u64, u64)>) -> Vec<u64> { std.sync.Shared.with(tables, { t => t.fields(mut all) }) }
+    fn blocks(from: i64, to: i64, gens: Vec<u64>) -> Vec<BlockRef> { std.sync.Shared.with(tables, { t => t.look(from, to, gens) }) }
+    fn path_of(b: BlockRef) -> str { file_path(dir, b.day, b.info.shard) }
+    fn reserve(n: u64) -> u64 { std.sync.Shared.with(tables, { t => t.imported.fetch_add(n, .Relaxed) }) }
+    fn put_block(bytes: Vec<u8>, info: BlockInfo, now: i64) fails { std.sys.IoError } {
+        let done = std.sync.Shared.with(tables, { t => try t.put_block(bytes, info, day_of(now)) })
+        done?
+    }
+    fn sync() fails { std.sys.IoError } {
+        let done = std.sync.Shared.with(tables, { t => try t.sync() })
+        done?
+    }
+    fn rest(now: i64) fails { std.sys.IoError } {
+        let done = std.sync.Shared.with(tables, { t => try t.close_some(now, false) })
+        done?
+    }
+    fn flush(now: i64) fails { std.sys.IoError } {
+        let done = std.sync.Shared.with(tables, { t => try t.close_some(now, true) })
+        done?
+    }
+    fn forget(before: i64) -> u64 fails { std.sys.IoError } {
+        let done = std.sync.Shared.with(tables, { t => try t.forget(before) })
+        done?
+    }
+    fn forget_oldest(today: i64) -> bool fails { std.sys.IoError } {
+        let done = std.sync.Shared.with(tables, { t => try t.oldest() })
+        let .Some(day) = done? else { return false }
+        if day >= today { return false }
+        let gone = std.sync.Shared.with(tables, { t => try t.forget(day + 1) })
+        gone? > 0
+    }
+    fn set_full(full: bool) { std.sync.Shared.with(tables, { t => t.full.store(full, .Relaxed) }) }
+    fn totals() -> Totals { std.sync.Shared.with(tables, { t => t.totals() }) }
+}
+
+/// The same folder, to look at only. Another program may be writing in it.
+pub layer Store.Look(move dir: str): Store needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let tables: Shared<Tables> = open_tables(dir, false)?
+    defer close_tables(move tables)
+
+    fn add(_body: [u8], _d: Delivery) -> u64 fails { Refused } { fail Refused { status: 503, why: "This folder is only being looked at" } }
+    fn visit(q: Question, mut s: State, shard: u64) -> (u64, u64) { std.sync.Shared.with(tables, { t => t.visit(q, mut s, shard) }) }
+    fn fields(mut all: Map<str, (u64, u64)>) -> Vec<u64> { std.sync.Shared.with(tables, { t => t.fields(mut all) }) }
+    fn blocks(from: i64, to: i64, gens: Vec<u64>) -> Vec<BlockRef> { std.sync.Shared.with(tables, { t => t.look(from, to, gens) }) }
+    fn path_of(b: BlockRef) -> str { file_path(dir, b.day, b.info.shard) }
+    fn reserve(_n: u64) -> u64 { 0 }
+    fn put_block(_bytes: Vec<u8>, _info: BlockInfo, _now: i64) fails { std.sys.IoError } {}
+    fn sync() fails { std.sys.IoError } {}
+    fn rest(_now: i64) fails { std.sys.IoError } {}
+    fn flush(_now: i64) fails { std.sys.IoError } {}
+    fn forget(_before: i64) -> u64 fails { std.sys.IoError } { 0 }
+    fn forget_oldest(_today: i64) -> bool fails { std.sys.IoError } { false }
+    fn set_full(_full: bool) {}
+    fn totals() -> Totals { std.sync.Shared.with(tables, { t => t.totals() }) }
+}

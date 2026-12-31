@@ -1,0 +1,109 @@
+/// One mark for each line of a block: whether it is in the answer.
+namespace bloodsaw
+
+pub struct Bits {
+    pub words: Vec<u64> = []
+    pub n: u64 = 0
+}
+
+pub fn Bits.new(n: u64) -> Bits { Bits { words: Vec.filled((n + 63) / 64, 0), n } }
+
+pub fn Bits.all(n: u64) -> Bits {
+    let b = Bits.new(n)
+    b.fill(n)
+    b
+}
+
+@inline
+@overflow(wrap)
+pub fn Bits.set(mut b: Bits, i: u64) { b.words[i >> 6] = b.words[i >> 6] | 1u64 << (i & 63) }
+
+@inline
+@overflow(wrap)
+pub fn Bits.get(b: Bits, i: u64) -> bool { b.words[i >> 6] >> (i & 63) & 1 == 1 }
+
+/// Marks the first `n`.
+@overflow(wrap)
+pub fn Bits.fill(mut b: Bits, n: u64) {
+    for i in 0..n / 64 { b.words[i] = std.u64.MAX }
+    if n % 64 > 0 { b.words[n / 64] = b.words[n / 64] | (1u64 << (n % 64)) - 1 }
+}
+
+pub fn Bits.count(b: Bits) -> u64 {
+    let n: u64 = 0
+    for w in b.words { n += w.popcount() }
+    n
+}
+
+/// How many are marked from one place up to another.
+@overflow(wrap)
+pub fn Bits.count_between(b: Bits, from: u64, to: u64) -> u64 {
+    if from >= to { return 0 }
+    let a = from >> 6
+    let z = (to - 1) >> 6
+    let first = std.u64.MAX << (from & 63)
+    let last = std.u64.MAX >> (63 - (to - 1 & 63))
+    if a == z { return (b.words[a] & first & last).popcount() }
+    let n = (b.words[a] & first).popcount() + (b.words[z] & last).popcount()
+    for i in a + 1..z { n += b.words[i].popcount() }
+    n
+}
+
+/// Leaves only what is marked in both.
+@overflow(wrap)
+pub fn Bits.and(mut b: Bits, other: Bits) { for i in 0..b.words.len() { b.words[i] = b.words[i] & other.words[i] } }
+
+@overflow(wrap)
+pub fn Bits.or(mut b: Bits, other: Bits) { for i in 0..b.words.len() { b.words[i] = b.words[i] | other.words[i] } }
+
+/// Marks what wasn't, and the other way around.
+@overflow(wrap)
+pub fn Bits.flip(mut b: Bits) {
+    for i in 0..b.words.len() { b.words[i] = ~b.words[i] }
+    if b.n % 64 > 0 { b.words[b.n / 64] = b.words[b.n / 64] & (1u64 << (b.n % 64)) - 1 }
+}
+
+/// Takes the marks away before one place and from another on.
+@overflow(wrap)
+pub fn Bits.keep_between(mut b: Bits, from: u64, to: u64) {
+    for i in 0..b.words.len() {
+        let at = i << 6
+        if at + 64 <= from || at >= to {
+            b.words[i] = 0
+            continue
+        }
+        if at < from { b.words[i] = b.words[i] & std.u64.MAX << (from - at) }
+        if at + 64 > to { b.words[i] = b.words[i] & (1u64 << (to - at)) - 1 }
+    }
+}
+
+/// The places that are marked, in order.
+@overflow(wrap)
+pub fn Bits.places(b: Bits) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(b.count())
+    for i in 0..b.words.len() {
+        let w = b.words[i]
+        while w != 0 {
+            out.push((i << 6 | w.trailing_zeros()).to_u32())
+            w = w & w - 1
+        }
+    }
+    out
+}
+
+test "marks" {
+    let b = Bits.new(200)
+    for i in [0u64, 63, 64, 130, 199] { b.set(i) }
+    assert b.count() == 5 && b.get(130) && !b.get(131) && b.places() == [0, 63, 64, 130, 199]
+    assert b.count_between(0, 200) == 5 && b.count_between(1, 64) == 1 && b.count_between(64, 65) == 1 && b.count_between(65, 199) == 1 && b.count_between(5, 5) == 0
+    b.flip()
+    assert b.count() == 195 && !b.get(0) && b.get(1)
+    b.keep_between(10, 70)
+    assert b.count() == 58 && !b.get(9) && b.get(69) && !b.get(70)
+    let all = Bits.all(130)
+    assert all.count() == 130
+    all.and(Bits.new(130))
+    assert all.count() == 0
+    all.or(Bits.all(130))
+    assert all.count() == 130
+}

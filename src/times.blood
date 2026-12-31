@@ -1,0 +1,274 @@
+/// Times as programs write them. All of them become nanoseconds since 1970. A time without a zone is taken as UTC.
+namespace bloodsaw
+
+pub const SECOND: i64 = 1_000_000_000
+
+/// A time, and where the text goes on after it.
+@derive(Copy)
+pub struct Found { pub ts: i64, pub end: u64 }
+
+/// Days from 1970 to a date.
+@overflow(wrap)
+pub fn days_from(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp = (month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + day - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Reads exactly `n` digits.
+@inline
+@overflow(wrap)
+priv fn digits(s: [u8], at: u64, n: u64) -> i64 {
+    if at + n > s.len() { return -1 }
+    let x: i64 = 0
+    for i in 0..n {
+        let c = s[at + i]
+        if c < '0' || c > '9' { return -1 }
+        x = x * 10 + (c - '0').to_i64()
+    }
+    x
+}
+
+/// The month that begins with these three letters, or 0.
+@overflow(wrap)
+priv fn month_at(s: [u8], at: u64) -> i64 {
+    if at + 3 > s.len() { return 0 }
+    let names: [u8] = "janfebmaraprmayjunjulaugsepoctnovdec"
+    for m in 0..12u64 { if s[at] | 32 == names[m * 3] && s[at + 1] | 32 == names[m * 3 + 1] && s[at + 2] | 32 == names[m * 3 + 2] { return m.to_i64() + 1 } }
+    0
+}
+
+/// `10:11:12`, with a fraction if there is one. The fraction can follow a point or a comma.
+@overflow(wrap)
+priv fn clock_at(s: [u8], at: u64) -> Option<Found> {
+    let h = digits(s, at, 2)
+    let m = digits(s, at + 3, 2)
+    if h < 0 || h > 23 || m < 0 || m > 59 || s[at + 2] != ':' { return .None }
+    let end = at + 5
+    let sec: i64 = 0
+    if end < s.len() && s[end] == ':' {
+        sec = digits(s, end + 1, 2)
+        if sec < 0 || sec > 60 { return .None }
+        end += 3
+    }
+    let nano: i64 = 0
+    if end + 1 < s.len() && (s[end] == '.' || s[end] == ',') && s[end + 1] >= '0' && s[end + 1] <= '9' {
+        let unit: i64 = 100_000_000
+        end += 1
+        while end < s.len() && s[end] >= '0' && s[end] <= '9' {
+            nano += (s[end] - '0').to_i64() * unit
+            unit = unit / 10
+            end += 1
+        }
+    }
+    .Some(Found { ts: ((h * 60 + m) * 60 + sec) * SECOND + nano, end })
+}
+
+/// `Z`, `+02:00`, `-0700` or `+02`, as nanoseconds east of UTC, after at most one space.
+@overflow(wrap)
+priv fn zone_at(s: [u8], from: u64) -> Found {
+    let none = Found { ts: 0, end: from }
+    let at = if from + 1 < s.len() && s[from] == ' ' && (s[from + 1] == '+' || s[from + 1] == '-') { from + 1 } else { from }
+    if at >= s.len() { return none }
+    if s[at] == 'Z' || s[at] == 'z' { return Found { ts: 0, end: at + 1 } }
+    if s[at] != '+' && s[at] != '-' { return none }
+    let h = digits(s, at + 1, 2)
+    if h < 0 || h > 14 { return none }
+    let colon = at + 3 < s.len() && s[at + 3] == ':'
+    let m = digits(s, if colon { at + 4 } else { at + 3 }, 2)
+    let end = if m < 0 { at + 3 } else if colon { at + 6 } else { at + 5 }
+    let ns = (h * 3600 + (if m < 0 { 0 } else { m }) * 60) * SECOND
+    Found { ts: if s[at] == '-' { 0 - ns } else { ns }, end }
+}
+
+/// The date and time that a text begins with. Without a year, it is the one that brings it closest to `now`.
+@overflow(wrap)
+pub fn time_at(s: [u8], from: u64, now: i64) -> Option<Found> {
+    if from + 10 > s.len() { return .None }
+    let c = s[from]
+    // 2026-12-31T10:11:12.345Z, 2026-12-31 10:11:12,345 and 2026/12/31 10:11:12
+    let year = digits(s, from, 4)
+    if year >= 1970 && (s[from + 4] == '-' || s[from + 4] == '/' || s[from + 4] == '.') && s[from + 7] == s[from + 4] {
+        let month = digits(s, from + 5, 2)
+        let day = digits(s, from + 8, 2)
+        if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+        let start = days_from(year, month, day) * 86_400 * SECOND
+        if from + 10 >= s.len() || s[from + 10] != 'T' && s[from + 10] != ' ' && s[from + 10] != 't' { return .Some(Found { ts: start, end: from + 10 }) }
+        let .Some(clock) = clock_at(s, from + 11) else { return .Some(Found { ts: start, end: from + 10 }) }
+        let zone = zone_at(s, clock.end)
+        return .Some(Found { ts: start + clock.ts - zone.ts, end: zone.end })
+    }
+    // 081109 203615, as Hadoop writes it
+    if c >= '0' && c <= '9' && from + 13 <= s.len() && s[from + 6] == ' ' {
+        let a = digits(s, from, 6)
+        let b = digits(s, from + 7, 6)
+        let month = a / 100 % 100
+        let day = a % 100
+        if a >= 0 && b >= 0 && month >= 1 && month <= 12 && day >= 1 && day <= 31 && b / 10_000 < 24 && b / 100 % 100 < 60 && b % 100 <= 60 && (from + 13 == s.len() || s[from + 13] == ' ') {
+            return .Some(Found { ts: (days_from(2000 + a / 10_000, month, day) * 86_400 + b / 10_000 * 3600 + b / 100 % 100 * 60 + b % 100) * SECOND, end: from + 13 })
+        }
+    }
+    // 17/06/09 20:10:40, as Spark writes it
+    if c >= '0' && c <= '9' && s[from + 2] == '/' && s[from + 5] == '/' && s[from + 8] == ' ' {
+        let y = digits(s, from, 2)
+        let month = digits(s, from + 3, 2)
+        let day = digits(s, from + 6, 2)
+        if y >= 0 && month >= 1 && month <= 12 && day >= 1 && day <= 31 && clock_at(s, from + 9) is .Some(clock) { return .Some(Found { ts: days_from(2000 + y, month, day) * 86_400 * SECOND + clock.ts, end: clock.end }) }
+    }
+    // 10/Oct/2000:13:55:36 -0700, as web servers write it
+    if s[from + 2] == '/' && from + 20 <= s.len() && month_at(s, from + 3) > 0 {
+        let month = month_at(s, from + 3)
+        let day = digits(s, from, 2)
+        let y = digits(s, from + 7, 4)
+        if day < 1 || day > 31 || y < 1970 { return .None }
+        let .Some(clock) = clock_at(s, from + 12) else { return .None }
+        let zone = zone_at(s, clock.end)
+        return .Some(Found { ts: days_from(y, month, day) * 86_400 * SECOND + clock.ts - zone.ts, end: zone.end })
+    }
+    // Oct 11 22:14:15 and Oct  1 22:14:15, as syslog writes it, with or without the name of the day in front
+    let at = if from + 4 < s.len() && s[from + 3] == ' ' && month_at(s, from) == 0 && month_at(s, from + 4) > 0 { from + 4 } else { from }
+    let month = month_at(s, at)
+    if month > 0 && at + 15 <= s.len() && s[at + 3] == ' ' {
+        let day = if s[at + 4] == ' ' { digits(s, at + 5, 1) } else { digits(s, at + 4, 2) }
+        if day < 1 || day > 31 { return .None }
+        let .Some(clock) = clock_at(s, at + 7) else { return .None }
+        // Fri Oct 11 22:14:15 2024
+        let y = if clock.end + 5 <= s.len() && s[clock.end] == ' ' { digits(s, clock.end + 1, 4) } else { -1 }
+        if y >= 1970 && y < 2200 && (clock.end + 5 == s.len() || !(s[clock.end + 5] >= '0' && s[clock.end + 5] <= '9')) {
+            return .Some(Found { ts: days_from(y, month, day) * 86_400 * SECOND + clock.ts, end: clock.end + 5 })
+        }
+        let this = std.time.civil_from_days(std.num.clamp(day_of(now), 0, 100_000)).year.to_i64()
+        let ts = days_from(this, month, day) * 86_400 * SECOND + clock.ts
+        // In January, a line from December is from last year.
+        if ts > now + 30 * DAY_NS { ts = days_from(this - 1, month, day) * 86_400 * SECOND + clock.ts }
+        return .Some(Found { ts, end: clock.end })
+    }
+    .None
+}
+
+/// A time as a number: seconds, milliseconds, microseconds or nanoseconds since 1970, by how large it is.
+@overflow(wrap)
+pub fn time_of_number(x: f64) -> Option<i64> {
+    if !(x > 0.0) { return .None }
+    if x < 100_000_000_000.0 { .Some((x * 1000.0 + 0.5).floor().to_i64() * 1_000_000) } else if x < 100_000_000_000_000.0 { .Some((x * 1000.0 + 0.5).floor().to_i64() * 1_000) } else if x < 100_000_000_000_000_000.0 { .Some((x * 1000.0).to_i64()) } else if x < 9_200_000_000_000_000_000.0 { .Some(x.to_i64()) } else { .None }
+}
+
+/// The same for digits, so that nanoseconds stay exact.
+@overflow(wrap)
+pub fn time_of_digits(s: [u8]) -> Option<i64> {
+    let n = s.len()
+    if n < 9 || n > 40 { return .None }
+    let x: i64 = 0
+    let i: u64 = 0
+    while i < n && s[i] >= '0' && s[i] <= '9' && i < 19 {
+        x = x * 10 + (s[i] - '0').to_i64()
+        i += 1
+    }
+    if i < 9 { return .None }
+    if i < n {
+        if s[i] != '.' && s[i] != 'e' && s[i] != 'E' { return .None }
+        // A fraction of a second, to the last digit.
+        if s[i] == '.' && i <= 11 {
+            let unit: i64 = 100_000_000
+            x = x * SECOND
+            for c in s[i + 1..] {
+                if c < '0' || c > '9' { return time_of_number(number_in(s) ?? return .None) }
+                x += (c - '0').to_i64() * unit
+                unit = unit / 10
+            }
+            return .Some(x)
+        }
+        return time_of_number(number_in(s) ?? return .None)
+    }
+    .Some(if x < 100_000_000_000 { x * SECOND } else if x < 100_000_000_000_000 { x * 1_000_000 } else if x < 100_000_000_000_000_000 { x * 1_000 } else { x })
+}
+
+/// A field that holds a time and nothing else.
+pub fn parse_time(s: [u8], now: i64) -> Option<i64> {
+    let t = std.bytes.trim_ascii(s)
+    if t.len() == 0 { return .None }
+    if time_at(t, 0, now) is .Some(f) && f.end == t.len() { return .Some(f.ts) }
+    if t[0] >= '0' && t[0] <= '9' { return time_of_digits(t) }
+    // Thu, 31 Dec 2026 10:11:12 GMT
+    if t.len() >= 25 && t[3] == ',' && month_at(t, 8) > 0 {
+        let day = digits(t, 5, 2)
+        let y = digits(t, 12, 4)
+        if clock_at(t, 17) is .Some(clock) && day > 0 && y > 0 { return .Some(days_from(y, month_at(t, 8), day) * 86_400 * SECOND + clock.ts - zone_at(t, clock.end).ts) }
+    }
+    .None
+}
+
+/// A time for people and for programs: 2026-12-31T10:11:12.345Z, with as many digits as it needs, but at least three.
+@overflow(wrap)
+pub fn push_time(mut out: std.bytes.Bytes, ts: i64) {
+    let day = day_of(ts)
+    let rest = ts - day * DAY_NS
+    let d = std.time.civil_from_days(std.num.clamp(day, -100_000, 2_000_000))
+    let sec = rest / SECOND
+    let nano = rest % SECOND
+    push_digits(mut out, d.year.to_i64(), 4)
+    out.push_byte('-')
+    push_digits(mut out, d.month.to_i64(), 2)
+    out.push_byte('-')
+    push_digits(mut out, d.day.to_i64(), 2)
+    out.push_byte('T')
+    push_digits(mut out, sec / 3600, 2)
+    out.push_byte(':')
+    push_digits(mut out, sec / 60 % 60, 2)
+    out.push_byte(':')
+    push_digits(mut out, sec % 60, 2)
+    out.push_byte('.')
+    if nano % 1_000_000 == 0 { push_digits(mut out, nano / 1_000_000, 3) } else if nano % 1000 == 0 { push_digits(mut out, nano / 1000, 6) } else { push_digits(mut out, nano, 9) }
+    out.push_byte('Z')
+}
+
+@overflow(wrap)
+priv fn push_digits(mut out: std.bytes.Bytes, x: i64, n: u64) {
+    let unit: i64 = 1
+    for _ in 1..n { unit = unit * 10 }
+    let left = x
+    for _ in 0..n {
+        out.push_byte((left / unit % 10).to_u8() + '0')
+        unit = unit / 10
+    }
+}
+
+pub fn show_time(ts: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_time(mut out, ts)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+const NOW: i64 = 1_798_711_872_000_000_000
+
+priv fn read_time(s: str) -> str { if parse_time(s, NOW) is .Some(t) { show_time(t) } else { "none" } }
+priv fn begins(s: str) -> (str, u64) { if time_at(s, 0, NOW) is .Some(f) { (show_time(f.ts), f.end) } else { ("none", 0) } }
+
+test "times as programs write them" {
+    assert show_time(NOW) == "2026-12-31T10:11:12.000Z" && show_time(0) == "1970-01-01T00:00:00.000Z" && show_time(-1) == "1969-12-31T23:59:59.999999999Z"
+    assert read_time("2026-12-31T10:11:12.345Z") == "2026-12-31T10:11:12.345Z" && read_time("2026-12-31T10:11:12+02:00") == "2026-12-31T08:11:12.000Z"
+    assert read_time("2026-12-31 10:11:12,345") == "2026-12-31T10:11:12.345Z" && read_time("2026/12/31 10:11:12") == "2026-12-31T10:11:12.000Z"
+    assert read_time("2024-11-21T16:09:27.123456789-0730") == "2024-11-21T23:39:27.123456789Z" && read_time("2026-12-31") == "2026-12-31T00:00:00.000Z"
+    assert read_time("1798711872") == "2026-12-31T10:11:12.000Z" && read_time("1798711872345") == "2026-12-31T10:11:12.345Z"
+    assert read_time("1798711872345678") == "2026-12-31T10:11:12.345678Z" && read_time("1798711872345678901") == "2026-12-31T10:11:12.345678901Z"
+    assert read_time("1798711872.345678") == "2026-12-31T10:11:12.345678Z" && read_time("1.798711872e9") == "none"
+    assert read_time("Thu, 31 Dec 2026 10:11:12 GMT") == "2026-12-31T10:11:12.000Z"
+    for bad in ["", "hello", "2026-13-01T00:00:00Z", "12345", "2026-12-31T10:11:12Z and more", "10/Oct/2000"] { assert read_time(bad) == "none" }
+}
+
+test "times at the start of a line" {
+    assert begins("081109 203615 148 INFO dfs") == ("2008-11-09T20:36:15.000Z", 13)
+    assert begins("17/06/09 20:10:40 INFO executor") == ("2017-06-09T20:10:40.000Z", 17)
+    assert begins("10/Oct/2000:13:55:36 -0700] \"GET") == ("2000-10-10T20:55:36.000Z", 26)
+    assert begins("Oct 11 22:14:15 mymachine su:") == ("2026-10-11T22:14:15.000Z", 15)
+    assert begins("Jan  2 22:14:15 mymachine") == ("2026-01-02T22:14:15.000Z", 15)
+    assert begins("Fri Oct 11 22:14:15 2024 x") == ("2024-10-11T22:14:15.000Z", 24)
+    assert begins("2026-12-31 10:11:12.5 INFO") == ("2026-12-31T10:11:12.500Z", 21)
+    assert begins("nothing at all here").1 == 0 && begins("1234567 abcdefg").1 == 0
+    // Early in January, December was last year.
+    let .Some(f) = time_at("Dec 31 23:59:59 host", 0, NOW + 5 * DAY_NS) else { return }
+    assert show_time(f.ts) == "2026-12-31T23:59:59.000Z"
+}

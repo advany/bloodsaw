@@ -1,0 +1,368 @@
+/// Words, cut the way Datadog cuts them. The line `web-1 took 12.5ms: don't panic` has the words `web`, `1`, `took`,
+/// `12.5ms`, `don't` and `panic`. A search finds whole words, so lines and questions are cut by the same rule. It is
+/// Unicode's (UAX 29): a dot or an apostrophe holds two letters together, or two digits, but not a letter and a digit.
+///
+/// The same cut splits a line in what stays the same and what changes. A word with a digit in it changes from line to
+/// line, so it leaves a hole in the pattern: `web-\xff took \xff: don't panic`.
+namespace bloodsaw
+
+// What a character does in a word.
+const GAP: u8 = 0
+const LETTER: u8 = 1
+const DIGIT: u8 = 2
+/// `_` holds everything together.
+const LOW: u8 = 3
+/// `.` and `'` stand between two letters or two digits.
+const DOT: u8 = 4
+/// `:` stands between two letters.
+const COLON: u8 = 5
+/// `,` and `;` stand between two digits.
+const COMMA: u8 = 6
+/// The first byte of a character outside ASCII. `wide_kind` says more.
+const WIDE: u8 = 7
+/// A word of one character, as in Chinese, Japanese and Thai, which don't put spaces between words.
+const ALONE: u8 = 8
+/// An accent that belongs to the character before it.
+const MARK: u8 = 9
+
+/// What stands in a pattern where a word was. These bytes never occur in UTF-8.
+pub const HOLE: u8 = 0xff
+/// The same for a UUID, which is five words, but stays in one piece.
+pub const HOLE_UUID: u8 = 0xfe
+
+const KINDS: [u8; 256] = kinds()
+
+priv fn kinds() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for i in 0..256u64 {
+        let c = i.to_u8()
+        t[i] = if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' { LETTER }
+            else if c >= '0' && c <= '9' { DIGIT }
+            else if c == '_' { LOW }
+            else if c == '.' || c == '\'' { DOT }
+            else if c == ':' { COLON }
+            else if c == ',' || c == ';' { COMMA }
+            else if c >= 0xc2 && c <= 0xf4 { WIDE }
+            else { GAP }
+    }
+    t
+}
+
+/// What a character outside ASCII does.
+priv fn wide_kind(c: u32) -> u8 {
+    if c < 0x100 {
+        return if c == 0xb7 { COLON } else if c == 0xaa || c == 0xb5 || c == 0xba || c >= 0xc0 && c != 0xd7 && c != 0xf7 { LETTER } else { GAP }
+    }
+    if c < 0x2000 {
+        if c >= 0x300 && c < 0x370 { return MARK }
+        if c >= 0xe00 && c < 0xf00 || c >= 0x1000 && c < 0x10a0 || c >= 0x1780 && c < 0x1800 { return ALONE }
+        return if c == 0x37e || c == 0x387 || c == 0x589 || c == 0x60c || c == 0x61b || c == 0x61f || c >= 0x66a && c <= 0x66d || c == 0x6d4 || c == 0x964 || c == 0x965 || c == 0x1680 { GAP } else { LETTER }
+    }
+    if c < 0x2070 { return if c == 0x2018 || c == 0x2019 { DOT } else if c == 0x200c || c == 0x200d { MARK } else { GAP } }
+    if c < 0x2e80 { return if c >= 0x20d0 && c < 0x2100 { MARK } else if c >= 0x2100 && c < 0x2190 || c >= 0x2c00 && c < 0x2e00 { LETTER } else { GAP } }
+    if c < 0xa000 {
+        if c >= 0x3000 && c < 0x3040 { return if c >= 0x3005 && c <= 0x3007 { ALONE } else { GAP } }
+        return if c >= 0x3100 && c < 0x3190 { LETTER } else { ALONE }
+    }
+    if c < 0xe000 { return LETTER }
+    if c < 0x10000 {
+        if c < 0xf900 { return GAP }
+        if c < 0xfb00 { return ALONE }
+        if c < 0xfe00 || c >= 0xfe70 && c < 0xfeff { return LETTER }
+        if c < 0xfe10 || c == 0xfeff { return MARK }
+        if c >= 0xff66 && c < 0xffa0 { return ALONE }
+        return if c >= 0xff10 && c <= 0xff19 || c >= 0xff21 && c <= 0xff3a || c >= 0xff41 && c <= 0xff5a || c >= 0xffa0 && c < 0xffe0 { LETTER } else { GAP }
+    }
+    if c >= 0x1f000 && c < 0x20000 { return GAP }
+    if c >= 0x20000 && c < 0x40000 { return ALONE }
+    if c >= 0xe0000 { MARK } else { LETTER }
+}
+
+/// The character that starts here, and its length. The text is UTF-8, so a first byte is never alone.
+@overflow(wrap)
+priv fn wide_at(s: [u8], at: u64) -> (u32, u64) {
+    let a = s[at].to_u32()
+    let left = s.len() - at
+    if a < 0xe0 { return if left < 2 { (0, left) } else { ((a & 31) << 6 | (s[at + 1] & 63).to_u32(), 2) } }
+    if a < 0xf0 { return if left < 3 { (0, left) } else { ((a & 15) << 12 | (s[at + 1] & 63).to_u32() << 6 | (s[at + 2] & 63).to_u32(), 3) } }
+    if left < 4 { (0, left) } else { ((a & 7) << 18 | (s[at + 1] & 63).to_u32() << 12 | (s[at + 2] & 63).to_u32() << 6 | (s[at + 3] & 63).to_u32(), 4) }
+}
+
+/// What the character at a place does, and how long it is.
+@inline
+priv fn kind_at(s: [u8], at: u64) -> (u8, u64) {
+    let k = KINDS[s[at].to_u64()]
+    if k != WIDE { return (k, 1) }
+    let (c, len) = wide_at(s, at)
+    (wide_kind(c), len)
+}
+
+/// Where the word ends that starts at `from`, and whether it has a digit. Without a word there, it ends where it starts.
+@overflow(wrap)
+pub fn word_end(s: [u8], from: u64) -> (u64, bool) {
+    let n = s.len()
+    let at = from
+    let digit = false
+    let last = GAP
+    while at < n {
+        let k = KINDS[s[at].to_u64()]
+        if k == LETTER || k == DIGIT || k == LOW {
+            if k == DIGIT { digit = true }
+            last = k
+            at += 1
+            continue
+        }
+        if k == GAP { break }
+        let len: u64 = 1
+        if k == WIDE {
+            let (c, wide) = wide_at(s, at)
+            k = wide_kind(c)
+            len = wide
+            if k == LETTER {
+                last = LETTER
+                at += len
+                continue
+            }
+            if k == MARK && at > from {
+                at += len
+                continue
+            }
+            if k == ALONE {
+                if at > from { break }
+                at += len
+                while at < n {
+                    let (m, more) = kind_at(s, at)
+                    if m != MARK { break }
+                    at += more
+                }
+                break
+            }
+            if k == GAP || k == MARK { break }
+        }
+        // A dot, a colon or a comma: it depends on what stands on both sides.
+        if at + len >= n || last != LETTER && last != DIGIT { break }
+        let (next, _) = kind_at(s, at + len)
+        if next != last || k == COLON && next != LETTER || k == COMMA && next != DIGIT { break }
+        at += len
+    }
+    (at, digit)
+}
+
+@derive(Copy)
+pub struct Word { pub from: u64, pub to: u64, pub digit: bool }
+
+/// The next word at or after a place.
+@overflow(wrap)
+pub fn next_word(s: [u8], at: u64) -> Option<Word> {
+    let i = at
+    while i < s.len() {
+        let k = KINDS[s[i].to_u64()]
+        if k == GAP || k >= DOT && k <= COMMA {
+            i += 1
+            continue
+        }
+        let (end, digit) = word_end(s, i)
+        if end > i { return .Some(Word { from: i, to: end, digit }) }
+        i += if k == WIDE { wide_at(s, i).1 } else { 1 }
+    }
+    .None
+}
+
+/// Whether a UUID starts here, and ends with a word.
+@overflow(wrap)
+pub fn uuid_at(s: [u8], at: u64) -> bool {
+    if at + 36 > s.len() || s[at + 8] != '-' || s[at + 13] != '-' || s[at + 18] != '-' || s[at + 23] != '-' { return false }
+    for i in 0..36u64 {
+        let c = s[at + i]
+        let hex = c >= '0' && c <= '9' || c >= 'a' && c <= 'f'
+        if !hex && i != 8 && i != 13 && i != 18 && i != 23 { return false }
+    }
+    at + 36 == s.len() || word_end(s, at + 24).0 == at + 36
+}
+
+/// Writes a number in as few bytes as it needs, seven bits in each.
+@overflow(wrap)
+pub fn push_len(mut out: Vec<u8>, n: u64) {
+    let x = n
+    while x >= 128 {
+        out.push((x & 127).to_u8() | 128)
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+/// Reads such a number, and moves on.
+@inline
+@overflow(wrap)
+pub fn read_len(b: [u8], mut at: u64) -> u64 {
+    let first = b[at].to_u64()
+    at += 1
+    if first < 128 { return first }
+    let x = first & 127
+    let shift: u64 = 7
+    while at < b.len() && shift < 64 {
+        let c = b[at].to_u64()
+        at += 1
+        x = x | (c & 127) << shift
+        if c < 128 { break }
+        shift += 7
+    }
+    x
+}
+
+/// Splits a text. The words that change go to `vars`, each with its length in front, and leave a hole in `pattern`.
+/// Returns how many there are.
+@overflow(wrap)
+pub fn split(s: [u8], mut pattern: Vec<u8>, mut vars: Vec<u8>) -> u32 {
+    let n = s.len()
+    let i: u64 = 0
+    // What comes before this is in the pattern already.
+    let done: u64 = 0
+    let holes: u32 = 0
+    while i < n {
+        let k = KINDS[s[i].to_u64()]
+        if k == GAP || k >= DOT && k <= COMMA {
+            i += 1
+            continue
+        }
+        let (end, digit) = word_end(s, i)
+        let hole = HOLE
+        if end == i + 8 && end < n && s[end] == '-' && uuid_at(s, i) {
+            end = i + 36
+            hole = HOLE_UUID
+        } else if !digit {
+            i = if end > i { end } else if k == WIDE { i + wide_at(s, i).1 } else { i + 1 }
+            continue
+        }
+        pattern.push_bytes(s[done..i])
+        pattern.push(hole)
+        push_len(mut vars, end - i)
+        vars.push_bytes(s[i..end])
+        holes += 1
+        i = end
+        done = end
+    }
+    pattern.push_bytes(s[done..n])
+    holes
+}
+
+/// Puts the words back in their holes.
+@overflow(wrap)
+pub fn join(pattern: [u8], vars: [u8], mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    let done: u64 = 0
+    for i in 0..pattern.len() {
+        if pattern[i] < HOLE_UUID { continue }
+        out.push_bytes(pattern[done..i])
+        done = i + 1
+        let len = read_len(vars, mut at)
+        out.push_bytes(vars[at..at + len])
+        at += len
+    }
+    out.push_bytes(pattern[done..])
+}
+
+/// How many holes a pattern has.
+@overflow(wrap)
+pub fn count_holes(pattern: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in pattern { if c >= HOLE_UUID { n += 1 } }
+    n
+}
+
+/// Short numbers and sizes, such as `404`, `12.5ms` and `v2`, are in so many lines that it doesn't help to note which
+/// blocks have them. Every other word is noted.
+@overflow(wrap)
+pub fn is_noted(word: [u8]) -> bool {
+    let n = word.len()
+    if n > 9 || n == 0 { return n > 0 }
+    if n <= 4 {
+        for c in word { if c >= '0' && c <= '9' { return false } }
+        return true
+    }
+    let i: u64 = 0
+    let digits: u64 = 0
+    let dots: u64 = 0
+    while i < n && (word[i] >= '0' && word[i] <= '9' || word[i] == '.') {
+        if word[i] == '.' { dots += 1 } else { digits += 1 }
+        i += 1
+    }
+    if digits == 0 || digits > 5 || dots > 1 || n - i > 2 { return true }
+    while i < n {
+        if KINDS[word[i].to_u64()] != LETTER { return true }
+        i += 1
+    }
+    false
+}
+
+/// The number of a word in the notes. Large and small letters are the same.
+@overflow(wrap)
+pub fn word_hash(word: [u8], mut scratch: Vec<u8>) -> u64 {
+    scratch.clear()
+    let plain = true
+    for c in word {
+        if c >= 128 { plain = false }
+        scratch.push(if c >= 'A' && c <= 'Z' { c | 32 } else { c })
+    }
+    if plain { return std.hash.wyhash(scratch, 0x5a77) }
+    let low = std.text.lower(std.text.from_utf8_lossy(word))
+    std.hash.wyhash(low, 0x5a77)
+}
+
+priv fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while next_word(s, at) is .Some(w) {
+        out.push(s[w.from..w.to].clone())
+        at = w.to
+    }
+    out
+}
+
+test "words are cut where Datadog cuts them" {
+    assert words_of("my.friend 192.168.1.1, 3,456 metric:cpu don't hello_world") == ["my.friend", "192.168.1.1", "3,456", "metric:cpu", "don't", "hello_world"]
+    assert words_of("my. friend version.2 5.star RequestId:5 hello-world") == ["my", "friend", "version", "2", "5", "star", "RequestId", "5", "hello", "world"]
+    assert words_of("blk_-160899 /10.250.19.102:54106 (12.5ms)") == ["blk_", "160899", "10.250.19.102", "54106", "12.5ms"]
+    assert words_of("...") == [] && words_of("") == [] && words_of("a.") == ["a"] && words_of(".a") == ["a"]
+}
+
+test "words in other scripts" {
+    assert words_of("Größe überall — Привет, мир!") == ["Größe", "überall", "Привет", "мир"]
+    assert words_of("错误3次") == ["错", "误", "3", "次"]
+    assert words_of("l’été 🩸 é") == ["l’été", "é"]
+}
+
+priv fn both_ways(s: str) -> (str, u32) {
+    let pattern: Vec<u8> = []
+    let vars: Vec<u8> = []
+    let holes = split(s, mut pattern, mut vars)
+    let back = std.bytes.Bytes.new()
+    join(pattern, vars, mut back)
+    if (back.to_str() ?? "") != s || count_holes(pattern) != holes.to_u64() { return ("different", 0) }
+    for i in 0..pattern.len() { if pattern[i] >= HOLE_UUID { pattern[i] = if pattern[i] == HOLE { '*' } else { '#' } } }
+    (std.text.from_utf8_lossy(pattern), holes)
+}
+
+test "a line can be split and put together again" {
+    let (a, n) = both_ways("web-1 took 12.5ms: don't panic")
+    assert a == "web-* took *: don't panic" && n == 2
+    assert both_ways("id=01a2c93b-9888-731f-8b27-3bb52b454142, x").0 == "id=#, x"
+    assert both_ways("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").0 == "#"
+    // One letter more, and it isn't a UUID.
+    assert both_ways("01a2c93b-9888-731f-8b27-3bb52b454142x").0 == "*-*-*-*-*"
+    assert both_ways("nothing here").1 == 0 && both_ways("").1 == 0 && both_ways("5").0 == "*"
+    let long = "x".repeat(300)
+    assert both_ways("a ${long}1 b").0 == "a * b"
+}
+
+test "short numbers aren't noted, and names and long numbers are" {
+    for w in ["404", "12.5ms", "3GB", "0", "99999", "v2", "8b27"] { assert !is_noted(w) }
+    for w in ["error", "192.168.1.1", "160899", "a1b2c3", "1.2.3", "x", "né"] { assert is_noted(w) }
+}
+
+test "large and small letters have one number" {
+    let s: Vec<u8> = []
+    assert word_hash("Timeout", mut s) == word_hash("tiMEOUT", mut s)
+    assert word_hash("ÉTÉ", mut s) == word_hash("été", mut s)
+    assert word_hash("time", mut s) != word_hash("timeout", mut s)
+}

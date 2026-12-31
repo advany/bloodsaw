@@ -1,0 +1,933 @@
+/// Answers questions about lines. Tables in memory come first, then the blocks, several at a time. A block is skipped if its
+/// time or its notes say that it has nothing, and counted without reading its lines if its directory knows enough.
+namespace bloodsaw
+
+/// What somebody wants to know.
+pub struct Question {
+    /// From this time up to that one, in nanoseconds since 1970.
+    pub from: i64 = std.i64.MIN
+    pub to: i64 = std.i64.MAX
+    pub filter: Expr = .All
+    /// How many lines to show, and which come first.
+    pub lines: u64 = 0
+    pub newest: bool = true
+    /// Only lines that come after this one, for the next page.
+    pub after: Option<LineId> = .None
+    /// Whether all lines have to be counted. Without this, a question for the newest ones can stop early.
+    pub total: bool = true
+    pub cuts: Vec<Cut> = []
+    /// Lines that look alike, together. With a step also how many there were in each step of time.
+    pub patterns: bool = false
+    pub step: i64 = 0
+}
+
+/// Lines in groups: by fields, by steps of time, or both.
+pub struct Cut {
+    pub by: Vec<str> = []
+    pub step: i64 = 0
+    pub measures: Vec<Measure> = []
+}
+
+/// Says which line it is. A line keeps this from the moment it came in.
+@derive(Copy, Eq)
+pub struct LineId { pub ts: i64, pub shard: u64, pub gen: u64, pub k: u64 }
+
+pub struct Line {
+    pub id: LineId
+    /// Names, kinds and values.
+    pub fields: Vec<(str, u8, str)> = []
+}
+
+pub struct Group {
+    /// The values it was grouped by, with their kinds.
+    pub keys: Vec<(u8, str)> = []
+    /// When its step began, in nanoseconds.
+    pub at: i64 = 0
+    pub count: u64 = 0
+    pub values: Vec<Option<f64>> = []
+}
+
+pub struct Pattern {
+    /// The words that stay the same, with `HOLE` where others stand.
+    pub text: Vec<u8>
+    pub count: u64
+    pub first: i64
+    pub last: i64
+    pub sample: str
+    /// How many lines there are of each status.
+    pub status: Vec<(str, u64)>
+    /// How many lines there were in each step of time.
+    pub steps: Vec<(i64, u64)>
+}
+
+pub struct Answer {
+    pub total: u64 = 0
+    /// Lines in the blocks that this was about, and blocks that were skipped because of their notes.
+    pub scanned: u64 = 0
+    pub blocks: u64 = 0
+    pub skipped: u64 = 0
+    pub lines: Vec<Line> = []
+    pub cuts: Vec<Vec<Group>> = []
+    pub patterns: Vec<Pattern> = []
+    /// Lines without a message, which have no pattern.
+    pub silent: u64 = 0
+}
+
+/// Why there is no answer.
+pub struct NoAnswer { pub why: str }
+
+/// A field with more different values than this can't be grouped by.
+const MOST_GROUPS: u64 = 1_000_000
+const MOST_PATTERNS: u64 = 100_000
+
+/// A number with the digits 0 to 9 and a to z.
+priv fn base36(x: u64) -> str {
+    if x == 0 { return "0" }
+    let out: Vec<u8> = []
+    let left = x
+    while left > 0 {
+        let d = (left % 36).to_u8()
+        out.push(if d < 10 { '0' + d } else { 'a' + d - 10 })
+        left = left / 36
+    }
+    out.reverse()
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn LineId.show(id: LineId) -> str { "${base36(id.ts.to_u64())}-${id.shard}-${id.gen}-${id.k}" }
+
+pub fn LineId.parse(s: str) -> Option<LineId> {
+    let p = s.split("-")
+    if p.len() != 4 { return .None }
+    let ts: Option<u64> = try std.num.parse_u64_radix(p[0], 36)
+    let shard: Option<u64> = try std.num.parse_u64(p[1])
+    let gen: Option<u64> = try std.num.parse_u64(p[2])
+    let k: Option<u64> = try std.num.parse_u64(p[3])
+    .Some(LineId { ts: ts?.to_i64(), shard: shard?, gen: gen?, k: k? })
+}
+
+priv fn LineId.cmp(a: LineId, b: LineId) -> Ordering { a.ts.cmp(b.ts).then(a.gen.cmp(b.gen)).then(a.shard.cmp(b.shard)).then(a.k.cmp(b.k)) }
+
+/// A line that may be in the answer. If it is in a block, its fields are read at the end.
+priv struct Pick { id: LineId, block: Option<BlockRef>, row: u64, line: Option<Line> }
+
+/// What one cut has counted so far.
+priv struct CutState {
+    keys: Dict = Dict {}
+    counts: Vec<u64> = []
+    tallies: Vec<Tally> = []
+}
+
+priv struct PatternState {
+    keys: Dict = Dict {}
+    all: Vec<PatternTally> = []
+    silent: u64 = 0
+}
+
+priv struct PatternTally { count: u64 = 0, first: i64 = std.i64.MAX, last: i64 = std.i64.MIN, sample: str = "", status: Map<str, u64> = Map.new(), steps: Map<i64, u64> = Map.new() }
+
+/// What has been found so far.
+pub struct State {
+    total: u64 = 0
+    skipped: u64 = 0
+    picks: Vec<Pick> = []
+    cuts: Vec<CutState> = []
+    patterns: PatternState = PatternState {}
+    failed: Option<str> = .None
+}
+
+priv fn Question.new_state(q: Question) -> State {
+    let s = State {}
+    for c in q.cuts { s.cuts.push(CutState { tallies: [Tally.new(m) for m in c.measures] }) }
+    s
+}
+
+/// Only lines, so it can stop as soon as it has the newest ones.
+priv fn Question.is_short(q: Question) -> bool { q.lines > 0 && !q.total && q.cuts.len() == 0 && !q.patterns }
+
+// ---------------------------------------------------------------------------------------------------------
+// One table
+
+/// Works through one table or block.
+priv fn Question.visit(q: Question, mut t: Table, mut s: State, shard: u64, gen: u64, block: Option<BlockRef>) needs { Source } fails { Damaged, NoAnswer } {
+    let n = t.rows()
+    if n == 0 { return }
+    let chosen = t.select(q.filter)?
+    let rows = t.in_time(move chosen, q.from, q.to)?
+    let count = rows.count(n)
+    if count == 0 { return }
+    s.total += count
+    if q.lines > 0 { q.pick(mut t, rows, mut s, shard, gen, block)? }
+    let sel: Vec<u32> = []
+    let has_sel = false
+    for i in 0..q.cuts.len() {
+        if q.quick_cut(q.cuts[i], mut t, rows, count, mut s.cuts[i])? { continue }
+        if !has_sel {
+            sel = rows.places(n)
+            has_sel = true
+        }
+        q.cut(q.cuts[i], mut t, sel, mut s.cuts[i])?
+    }
+    if q.patterns {
+        if !has_sel { sel = rows.places(n) }
+        q.gather_patterns(mut t, sel, mut s.patterns)?
+    }
+}
+
+/// The step of time that a line is in, counted from 1970.
+@inline
+@overflow(wrap)
+pub fn step_of(ts: i64, step: i64) -> i64 { if ts >= 0 { ts / step } else { (ts - step + 1) / step } }
+
+/// Whether all lines of a block are in one step of time, and which one that is.
+priv fn one_step(t: Table, step: i64) -> Option<i64> {
+    if step == 0 { return .Some(0) }
+    if t.n == 0 { return .None }
+    let a = step_of(t.opened.info.min_ts, step)
+    if a == step_of(t.opened.info.max_ts, step) { .Some(a) } else { .None }
+}
+
+/// Counts that need no look at single lines: everything together, or a field of which the directory has all counts.
+priv fn Question.quick_cut(_q: Question, c: Cut, mut t: Table, rows: Rows, count: u64, mut s: CutState) -> bool needs { Source } fails { Damaged, NoAnswer } {
+    if c.measures.len() > 0 || c.by.len() > 1 { return false }
+    let .Some(at) = one_step(t, c.step) else { return false }
+    if c.by.len() == 0 {
+        let none: Vec<(u8, str)> = []
+        s.count(at, none, count)?
+        return true
+    }
+    let .Some(col) = t.look_up(c.by[0]) else { return true }
+    if !(rows is .All) || t.cols[col].split { return false }
+    t.need_dict(col)?
+    for code in 1..=t.cols[col].dict.len() {
+        let k = t.cols[col].counts[code - 1].to_u64()
+        if k > 0 { s.count_entry(at, t.cols[col].dict.entry(code), k)? }
+    }
+    true
+}
+
+/// The group with this step and these values.
+priv fn CutState.group(mut s: CutState, at: i64, keys: Vec<(u8, str)>) -> u64 fails { NoAnswer } {
+    let b: Vec<u8> = []
+    b.push_u64_le(at.to_u64())
+    for (tag, text) in keys {
+        b.push(tag)
+        push_len(mut b, text.len())
+        b.push_str(text)
+    }
+    let g = s.keys.intern(b).to_u64() - 1
+    if g >= s.counts.len() {
+        if g >= MOST_GROUPS { fail NoAnswer { why: "There are more than a million different groups. Group by fewer fields, or by a field with fewer values" } }
+        s.counts.push(0)
+        for i in 0..s.tallies.len() { s.tallies[i].grow(g + 1) }
+    }
+    g
+}
+
+priv fn CutState.count(mut s: CutState, at: i64, keys: Vec<(u8, str)>, n: u64) fails { NoAnswer } {
+    let g = s.group(at, keys)?
+    s.counts[g] += n
+}
+
+/// The values in a list, each once, or the value itself.
+priv fn values_in(entry: [u8]) -> Vec<(u8, str)> {
+    let text = entry[1..]
+    if entry[0] != TAG_JSON || text.len() == 0 || text[0] != '[' { return [(entry[0], std.text.from_utf8_lossy(text))] }
+    let out: Vec<(u8, str)> = []
+    let _ = any_in_json(text, [], { tag, x =>
+        let v = (tag, std.text.from_utf8_lossy(x))
+        if !out.contains(v) { out.push(move v) }
+        false
+    })
+    out
+}
+
+/// Counts a value. Of a list, every value in it counts.
+priv fn CutState.count_entry(mut s: CutState, at: i64, entry: [u8], n: u64) fails { NoAnswer } {
+    for v in values_in(entry) { s.count(at, [v.clone()], n)? }
+}
+
+/// The values of one field for the chosen lines: a number for each line, 0 for none, and the value of each number.
+priv struct Lane { slots: Vec<u32>, entries: Dict }
+
+priv fn Table.lane(mut t: Table, key: str, sel: Vec<u32>) -> Option<Lane> needs { Source } fails { Damaged } {
+    let .Some(col) = t.look_up(key) else { return .None }
+    t.need_dict(col)?
+    t.need_codes(col)?
+    let slots: Vec<u32> = Vec.with_capacity(sel.len())
+    if !t.cols[col].split {
+        let codes = t.cols[col].codes.view_of()
+        for r in sel { slots.push(if r < codes.len() { codes[r.to_u64()].to_u32() } else { 0 }) }
+        return .Some(Lane { slots, entries: Dict { bytes: t.cols[col].dict.bytes.clone(), ends: t.cols[col].dict.ends.clone() } })
+    }
+    t.need_sel(col, sel)?
+    let entries = Dict {}
+    let entry: Vec<u8> = []
+    let out = std.bytes.Bytes.new()
+    for r in sel {
+        out.clear()
+        let tag = t.write(col, r.to_u64(), mut out)
+        if tag == 0 {
+            slots.push(0)
+            continue
+        }
+        entry.clear()
+        entry.push(tag)
+        entry.push_bytes(out)
+        slots.push(entries.intern(entry))
+    }
+    .Some(Lane { slots, entries })
+}
+
+/// Makes sure that the values of these lines can be written.
+priv fn Table.need_sel(mut t: Table, col: u64, sel: Vec<u32>) needs { Source } fails { Damaged } {
+    if t.n == 0 { return }
+    t.need_dict(col)?
+    t.need_ranks(col)?
+    if !t.cols[col].split { return }
+    let look: Vec<bool> = Vec.filled(t.cols[col].dict.len() + 1, false)
+    for r in sel { look[t.cols[col].codes[r.to_u64()].to_u64()] = true }
+    look[0] = false
+    t.need_all_streams(col, look)?
+}
+
+/// Splits groups further. `local` has the group of each line, and gets the new one.
+@overflow(wrap)
+priv fn refine(mut local: Vec<u32>, mut groups: Vec<Vec<u32>>, slots: Vec<u32>, values: u64) {
+    let was = groups.len()
+    let next: Vec<Vec<u32>> = []
+    if was * (values + 1) <= 500_000 {
+        let table: Vec<u32> = Vec.filled(was * (values + 1), 0)
+        for i in 0..local.len() {
+            let at = local[i].to_u64() * (values + 1) + slots[i].to_u64()
+            if table[at] == 0 {
+                let row = groups[local[i].to_u64()].clone()
+                row.push(slots[i])
+                next.push(row)
+                table[at] = next.len().to_u32()
+            }
+            local[i] = table[at] - 1
+        }
+    } else {
+        let table: Map<u64, u32> = Map.new()
+        for i in 0..local.len() {
+            let id = local[i].to_u64() << 32 | slots[i].to_u64()
+            local[i] = match table.lookup(id) {
+                .Some(x) => x
+                .None => {
+                    let row = groups[local[i].to_u64()].clone()
+                    row.push(slots[i])
+                    next.push(row)
+                    table.insert(id, (next.len() - 1).to_u32())
+                    (next.len() - 1).to_u32()
+                }
+            }
+        }
+    }
+    groups = next
+}
+
+/// Groups the chosen lines, and adds up what was asked about each group.
+priv fn Question.cut(_q: Question, c: Cut, mut t: Table, sel: Vec<u32>, mut s: CutState) needs { Source } fails { Damaged, NoAnswer } {
+    let local: Vec<u32> = Vec.filled(sel.len(), 0)
+    let groups: Vec<Vec<u32>> = [[]]
+    let steps: Vec<i64> = [one_step(t, c.step) ?? 0]
+    if one_step(t, c.step) is .None {
+        t.need_ts()?
+        steps = []
+        let slots = step_slots(t, sel, c.step, mut steps)
+        refine(mut local, mut groups, slots, steps.len())
+    } else {
+        for g in mut groups { g.push(0) }
+    }
+    let lanes: Vec<Lane> = []
+    for key in c.by {
+        // Without the field, a line is in no group.
+        let .Some(lane) = move t.lane(key, sel)? else { return }
+        refine(mut local, mut groups, lane.slots, lane.entries.len())
+        lanes.push(move lane)
+    }
+    let counts: Vec<u64> = Vec.filled(groups.len(), 0)
+    for g in local { counts[g.to_u64()] += 1 }
+    let tallies: Vec<Tally> = []
+    for m in c.measures {
+        let one = Tally.new(m)
+        one.grow(groups.len())
+        t.measure(m, sel, local, mut one)?
+        tallies.push(move one)
+    }
+    for i in 0..groups.len() {
+        if counts[i] == 0 { continue }
+        let row = groups[i].clone()
+        // Every value of a list is a group of its own, so one row can be several groups.
+        let keys: Vec<Vec<(u8, str)>> = [[]]
+        let missing = false
+        for k in 0..lanes.len() {
+            if row[k + 1] == 0 {
+                missing = true
+                break
+            }
+            let values = values_in(lanes[k].entries.entry(row[k + 1].to_u64()))
+            let more: Vec<Vec<(u8, str)>> = []
+            for key in keys { for v in values {
+                let longer = key.clone()
+                longer.push(v.clone())
+                more.push(longer)
+            } }
+            keys = more
+        }
+        if missing { continue }
+        let at = steps[row[0].to_u64()]
+        for key in keys {
+            let g = s.group(at, key)?
+            s.counts[g] += counts[i]
+            for m in 0..tallies.len() { s.tallies[m].absorb(g, tallies[m], i) }
+        }
+    }
+}
+
+/// The step of time of each line, as a place in `steps`.
+@overflow(wrap)
+priv fn step_slots(t: Table, sel: Vec<u32>, step: i64, mut steps: Vec<i64>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(sel.len())
+    let known: Map<i64, u32> = Map.new()
+    let from: i64 = 1
+    let to: i64 = 0
+    let slot: u32 = 0
+    for r in sel {
+        let ts = t.ts[r.to_u64()]
+        // Lines come in order, so most are in the same step as the one before.
+        if ts < from || ts >= to {
+            let at = step_of(ts, step)
+            from = at * step
+            to = from + step
+            slot = match known.lookup(at) {
+                .Some(x) => x
+                .None => {
+                    steps.push(at)
+                    known.insert(at, (steps.len() - 1).to_u32())
+                    (steps.len() - 1).to_u32()
+                }
+            }
+        }
+        out.push(slot)
+    }
+    out
+}
+
+/// Adds up one measure for the chosen lines.
+priv fn Table.measure(mut t: Table, m: Measure, sel: Vec<u32>, local: Vec<u32>, mut into: Tally) needs { Source } fails { Damaged } {
+    let .Some(col) = t.look_up(m.field) else { return }
+    if m.kind == .Different {
+        let .Some(lane) = move t.lane(m.field, sel)? else { return }
+        let hashes: Vec<u64> = [0]
+        for code in 1..=lane.entries.len() { hashes.push(std.hash.wyhash(lane.entries.entry(code)[1..], 3)) }
+        for i in 0..sel.len() { if lane.slots[i] != 0 { into.see(local[i].to_u64(), hashes[lane.slots[i].to_u64()]) } }
+        return
+    }
+    t.need_dict(col)?
+    t.need_codes(col)?
+    let n = t.cols[col].dict.len()
+    if !t.cols[col].split {
+        let numbers: Vec<Option<f64>> = [.None]
+        for code in 1..=n { numbers.push(number_in(t.cols[col].dict.entry(code)[1..])) }
+        for i in 0..sel.len() {
+            let r = sel[i].to_u64()
+            if r < t.cols[col].codes.len() && numbers[t.cols[col].codes[r].to_u64()] is .Some(x) { into.add(local[i].to_u64(), x) }
+        }
+        return
+    }
+    t.need_sel(col, sel)?
+    // Where a pattern is only a hole, the numbers are there as numbers.
+    let quick: Vec<u64> = Vec.filled(n + 1, 0)
+    if t.n > 0 { for code in 1..=n {
+        let entry = t.cols[col].dict.entry(code)
+        let minus = entry.len() == 3 && entry[1] == '-' && entry[2] == HOLE
+        if t.cols[col].first[code - 1] == 0 || !(entry.len() == 2 && entry[1] == HOLE || minus) { continue }
+        let stream = t.cols[col].first[code - 1].to_u64() - 1
+        if t.cols[col].streams[stream].n > 0 && t.cols[col].streams[stream].is_number() { quick[code] = (stream + 1) * 2 + (if minus { 1 } else { 0 }) }
+    } }
+    let out = std.bytes.Bytes.new()
+    for i in 0..sel.len() {
+        let r = sel[i].to_u64()
+        if r >= t.cols[col].codes.len() { continue }
+        let code = t.cols[col].codes[r].to_u64()
+        if quick[code] > 0 {
+            let x = t.cols[col].streams[quick[code] / 2 - 1].number(t.cols[col].ranks[r].to_u64(), t.opened.pools)
+            into.add(local[i].to_u64(), if quick[code] & 1 == 1 { 0.0 - x } else { x })
+            continue
+        }
+        out.clear()
+        if t.write(col, r, mut out) != 0 && number_in(out) is .Some(x) { into.add(local[i].to_u64(), x) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Lines
+
+/// Keeps the lines that may be in the answer.
+priv fn Question.pick(q: Question, mut t: Table, rows: Rows, mut s: State, shard: u64, gen: u64, block: Option<BlockRef>) needs { Source } fails { Damaged } {
+    let n = t.rows()
+    t.need_ts()?
+    let places = rows.places(n)
+    let ids: Vec<(LineId, u64)> = []
+    if block is .Some(_) {
+        // They are in order, so only one end matters.
+        let left = q.lines
+        let i: u64 = 0
+        while i < places.len() && left > 0 {
+            let row = places[if q.newest { places.len() - 1 - i } else { i }].to_u64()
+            i += 1
+            let id = LineId { ts: t.ts[row], shard, gen, k: row - t.first_at(t.ts[row]) }
+            if !q.is_after(id) { continue }
+            ids.push((id, row))
+            left -= 1
+        }
+    } else {
+        let all: Vec<(i64, u64)> = [(t.ts[r.to_u64()], r.to_u64()) for r in places]
+        if q.newest { all.sort_by { a, b => b.0.cmp(a.0).then(b.1.cmp(a.1)) } } else { all.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) } }
+        for (ts, row) in all {
+            if ids.len() >= q.lines { break }
+            let k: u64 = 0
+            for i in 0..row { if t.ts[i] == ts { k += 1 } }
+            let id = LineId { ts, shard, gen, k }
+            if q.is_after(id) { ids.push((id, row)) }
+        }
+    }
+    let floor: Option<LineId> = if s.picks.len() >= q.lines { .Some(s.picks[q.lines - 1].id) } else { .None }
+    for (id, row) in ids {
+        if floor is .Some(f) && !q.comes_first(id, f) { continue }
+        s.picks.push(Pick { id, block, row, line: if block is .None { .Some(t.line(id, row)?) } else { .None } })
+    }
+    q.sort_picks(mut s.picks)
+}
+
+priv fn Question.comes_first(q: Question, a: LineId, b: LineId) -> bool { if q.newest { a.cmp(b) == .Greater } else { a.cmp(b) == .Less } }
+
+priv fn Question.is_after(q: Question, id: LineId) -> bool { if q.after is .Some(a) { q.comes_first(a, id) } else { true } }
+
+priv fn Question.sort_picks(q: Question, mut picks: Vec<Pick>) {
+    if q.newest { picks.sort_by { a, b => b.id.cmp(a.id) } } else { picks.sort_by { a, b => a.id.cmp(b.id) } }
+    picks.truncate(q.lines)
+}
+
+/// All fields of one line.
+priv fn Table.line(mut t: Table, id: LineId, row: u64) -> Line needs { Source } fails { Damaged } {
+    let l = Line { id }
+    let out = std.bytes.Bytes.new()
+    for i in 0..t.cols.len() {
+        t.need_value(i, row)?
+        out.clear()
+        let tag = t.write(i, row, mut out)
+        if tag != 0 { l.fields.push((t.cols[i].key.clone(), tag, std.text.from_utf8_lossy(out))) }
+    }
+    l
+}
+
+pub fn Line.get(l: Line, key: str) -> str {
+    for f in l.fields { if f.0 == key { return f.2.clone() } }
+    ""
+}
+
+/// Reads the fields of the lines that are in blocks.
+priv fn read_picks(move picks: Vec<Pick>) -> Vec<Line> needs { Store, std.sys.Fs, std.tasks.Tasks } fails { NoAnswer } {
+    // The lines of one block together, so that it is opened once.
+    let jobs: Vec<Vec<u64>> = []
+    for i in 0..picks.len() {
+        let .Some(b) = picks[i].block else { continue }
+        let at = jobs.find_index({ j => picks[j[0]].block is .Some(o) && o.day == b.day && o.info.shard == b.info.shard && o.info.gen == b.info.gen })
+        if at is .Some(k) { jobs[k].push(i) } else { jobs.push([i]) }
+    }
+    let next = std.sync.Atomic.new<u64>(0)
+    let done = std.tasks.run_workers(std.num.clamp(jobs.len(), 1, std.num.max(std.tasks.Tasks.width(), 1)), { _ =>
+        let out: Vec<(u64, Line)> = []
+        let bad: Option<str> = .None
+        loop {
+            let j = next.fetch_add(1, .Relaxed)
+            if j >= jobs.len() { break }
+            let .Some(b) = picks[jobs[j][0]].block else { continue }
+            match try lines_of(b, [(picks[i].id, picks[i].row) for i in jobs[j]]) {
+                .Ok(some) => { for k in 0..some.len() { out.push((jobs[j][k], some[k].clone())) } }
+                .Err(e) => bad = .Some(e.what.clone())
+            }
+        }
+        (out, bad)
+    })
+    let lines: Vec<Option<Line>> = [p.line.clone() for p in picks]
+    for (some, bad) in done {
+        if bad is .Some(why) { fail NoAnswer { why: why.clone() } }
+        for (i, l) in some { lines[i] = .Some(l.clone()) }
+    }
+    let out: Vec<Line> = []
+    for l in lines { if l is .Some(x) { out.push(x.clone()) } }
+    out
+}
+
+/// Opens a block and reads some of its lines.
+priv fn lines_of(b: BlockRef, wanted: Vec<(LineId, u64)>) -> Vec<Line> needs { Store, std.sys.Fs } fails { Damaged } {
+    try {
+        provide { Source.File(Store.path_of(b)) } {
+            let t = open_block(b.info)?
+            let out: Vec<Line> = []
+            for (id, row) in wanted { out.push(t.line(id, row)?) }
+            out
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail Damaged { what: "$path: ${std.text.show(kind)}" }
+        Damaged { what } => fail Damaged { what }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Patterns
+
+/// Counts the lines of each pattern of the message.
+priv fn Question.gather_patterns(q: Question, mut t: Table, sel: Vec<u32>, mut s: PatternState) needs { Source } fails { Damaged } {
+    t.need_dict(COL_MESSAGE)?
+    let .Some(col) = t.look_up("message") else {
+        s.silent += sel.len()
+        return
+    }
+    t.need_dict(col)?
+    t.need_codes(col)?
+    t.need_ts()?
+    let n = t.cols[col].dict.len()
+    let count: Vec<u64> = Vec.filled(n + 1, 0)
+    let first: Vec<u32> = Vec.filled(n + 1, 0)
+    let last: Vec<u32> = Vec.filled(n + 1, 0)
+    for r in sel {
+        let row = r.to_u64()
+        let code = if row < t.cols[col].codes.len() { t.cols[col].codes[row].to_u64() } else { 0 }
+        if count[code] == 0 || t.ts[row] < t.ts[first[code].to_u64()] { first[code] = r }
+        if count[code] == 0 || t.ts[row] >= t.ts[last[code].to_u64()] { last[code] = r }
+        count[code] += 1
+    }
+    s.silent += count[0]
+    // The place of each pattern among those of all blocks.
+    let place: Vec<u64> = Vec.filled(n + 1, NO_COLUMN)
+    let out = std.bytes.Bytes.new()
+    for code in 1..=n {
+        if count[code] == 0 { continue }
+        let i = s.keys.find(t.cols[col].dict.entry(code)).to_u64()
+        if i == 0 {
+            if s.all.len() >= MOST_PATTERNS {
+                s.silent += count[code]
+                continue
+            }
+            i = s.keys.intern(t.cols[col].dict.entry(code)).to_u64()
+            s.all.push(PatternTally {})
+        }
+        place[code] = i - 1
+        s.all[i - 1].count += count[code]
+        s.all[i - 1].first = std.num.min(s.all[i - 1].first, t.ts[first[code].to_u64()])
+        if t.ts[last[code].to_u64()] >= s.all[i - 1].last {
+            s.all[i - 1].last = t.ts[last[code].to_u64()]
+            t.need_value(col, last[code].to_u64())?
+            out.clear()
+            let _ = t.write(col, last[code].to_u64(), mut out)
+            s.all[i - 1].sample = std.text.from_utf8_lossy(out)
+        }
+    }
+    let slots: Vec<u32> = [if r < t.cols[col].codes.len() { t.cols[col].codes[r.to_u64()].to_u32() } else { 0 } for r in sel]
+    if t.lane("status", sel)? is .Some(lane) {
+        let local = slots.clone()
+        let groups: Vec<Vec<u32>> = [[i.to_u32()] for i in 0..=n]
+        refine(mut local, mut groups, lane.slots, lane.entries.len())
+        let counts: Vec<u64> = Vec.filled(groups.len(), 0)
+        for g in local { counts[g.to_u64()] += 1 }
+        for i in 0..groups.len() {
+            let p = place[groups[i][0].to_u64()]
+            if p == NO_COLUMN || groups[i][1] == 0 { continue }
+            let name = std.text.from_utf8_lossy(lane.entries.entry(groups[i][1].to_u64())[1..])
+            let _ = s.all[p].status.update_or_insert(move name, { => counts[i] }, { mut x => x += counts[i] })
+        }
+    }
+    if q.step > 0 {
+        let steps: Vec<i64> = []
+        let at = step_slots(t, sel, q.step, mut steps)
+        let groups: Vec<Vec<u32>> = [[i.to_u32()] for i in 0..=n]
+        refine(mut slots, mut groups, at, steps.len())
+        let counts: Vec<u64> = Vec.filled(groups.len(), 0)
+        for g in slots { counts[g.to_u64()] += 1 }
+        for i in 0..groups.len() {
+            let p = place[groups[i][0].to_u64()]
+            if p == NO_COLUMN { continue }
+            let _ = s.all[p].steps.update_or_insert(steps[groups[i][1].to_u64()], { => counts[i] }, { mut x => x += counts[i] })
+        }
+    }
+}
+
+priv fn PatternState.absorb(mut s: PatternState, other: PatternState) {
+    s.silent += other.silent
+    for k in 0..other.all.len() {
+        let i = s.keys.find(other.keys.entry(k + 1)).to_u64()
+        if i == 0 {
+            if s.all.len() >= MOST_PATTERNS {
+                s.silent += other.all[k].count
+                continue
+            }
+            let _ = s.keys.intern(other.keys.entry(k + 1))
+            s.all.push(other.all[k].clone())
+            continue
+        }
+        s.all[i - 1].absorb(other.all[k])
+    }
+}
+
+priv fn PatternTally.absorb(mut a: PatternTally, b: PatternTally) {
+    a.count += b.count
+    a.first = std.num.min(a.first, b.first)
+    if b.last > a.last {
+        a.last = b.last
+        a.sample = b.sample.clone()
+    }
+    b.status.for_each({ k, n => { let _ = a.status.update_or_insert(k.clone(), { => n }, { mut x => x += n }) } })
+    b.steps.for_each({ k, n => { let _ = a.steps.update_or_insert(k, { => n }, { mut x => x += n }) } })
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// All of it
+
+/// Whether the notes of a block say that it can have lines for this. It reads 32 bytes for each word.
+priv fn BlockRef.may_have(b: BlockRef, e: Expr) -> bool needs { Source } fails { Damaged } {
+    if b.info.notes == 0 { return true }
+    let bucket = std.bytes.Bytes.new()
+    e.may_be({ h =>
+        Source.read(b.info.at + b.info.notes_at + bucket_of(h, b.info.notes) * BUCKET, BUCKET, mut bucket)?
+        is_in(bucket, h)
+    })?
+}
+
+/// Works through a table in memory.
+pub fn Question.visit_table(q: Question, mut t: Table, mut s: State, shard: u64, gen: u64) {
+    provide { Source.Nothing } {
+        try { q.visit(mut t, mut s, shard, gen, .None)? } catch {
+            NoAnswer { why } => s.failed = .Some(why)
+            Damaged { what } => s.failed = .Some(what)
+        }
+    }
+}
+
+/// Works through one block of a file.
+priv fn Question.read_block(q: Question, b: BlockRef, mut s: State) needs { Store, std.sys.Fs } fails { NoAnswer } {
+    try {
+        provide { Source.File(Store.path_of(b)) } {
+            if !b.may_have(q.filter)? {
+                s.skipped += 1
+                return
+            }
+            let t = open_block(b.info)?
+            q.visit(mut t, mut s, b.info.shard, b.info.gen, .Some(b))?
+        }
+    } catch {
+        // A day that was just forgotten has no file any more.
+        std.sys.IoError { path, kind } => if !(kind is .NotFound) { fail NoAnswer { why: "$path: ${std.text.show(kind)}" } }
+        Damaged { what } => fail NoAnswer { why: what }
+        NoAnswer { why } => fail NoAnswer { why }
+    }
+}
+
+/// Answers a question, on as many threads as there are.
+pub fn answer(q: Question) -> Answer needs { Store, std.sys.Fs, std.tasks.Tasks } fails { NoAnswer } {
+    let a = Answer {}
+    // First what is in memory. A table that becomes a block in the meantime is only counted here.
+    let next = std.sync.Atomic.new<u64>(0)
+    let width = std.num.max(std.tasks.Tasks.width(), 1)
+    let hot = std.tasks.run_workers(std.num.min(width, 4), { _ =>
+        let s = q.new_state()
+        let gens: Vec<(u64, u64, u64)> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= SHARDS { break }
+            let (gen, rows) = Store.visit(q, mut s, i)
+            gens.push((i, gen, rows))
+        }
+        (s, gens)
+    })
+    let state = q.new_state()
+    let gens: Vec<u64> = Vec.filled(SHARDS, 0)
+    for (s, seen) in move hot {
+        q.merge(mut state, s)
+        for (i, gen, rows) in seen {
+            gens[i] = gen
+            a.scanned += rows
+        }
+    }
+    let blocks = Store.blocks(q.from, q.to, gens)
+    a.blocks = blocks.len()
+    for b in blocks { a.scanned += b.info.rows }
+    let short = q.is_short()
+    // The newest first, or the oldest, so that the others can be left alone soon.
+    if q.newest { blocks.sort_by { x, y => y.info.max_ts.cmp(x.info.max_ts) } } else { blocks.sort_by { x, y => x.info.min_ts.cmp(y.info.min_ts) } }
+    let edge = std.sync.Atomic.new<i64>(if q.newest { std.i64.MIN } else { std.i64.MAX })
+    if state.picks.len() >= q.lines && q.lines > 0 { edge.store(state.picks[q.lines - 1].id.ts, .Relaxed) }
+    let turn = std.sync.Atomic.new<u64>(0)
+    let cold = std.tasks.run_workers(std.num.clamp(blocks.len(), 1, width), { _ =>
+        let s = q.new_state()
+        loop {
+            let i = turn.fetch_add(1, .Relaxed)
+            if i >= blocks.len() || s.failed is .Some(_) { break }
+            if short {
+                let far = edge.load(.Relaxed)
+                if if q.newest { blocks[i].info.max_ts < far } else { blocks[i].info.min_ts > far } { break }
+            }
+            if (try q.read_block(blocks[i], mut s)) is .Err(e) { s.failed = .Some(e.why.clone()) }
+            if q.lines > 0 && s.picks.len() >= q.lines {
+                let ts = s.picks[q.lines - 1].id.ts
+                let far = edge.load(.Relaxed)
+                // Somebody else may set it at the same time. Then it is a little less sharp, which does no harm.
+                if if q.newest { ts > far } else { ts < far } { edge.store(ts, .Relaxed) }
+            }
+        }
+        s
+    })
+    for s in move cold { q.merge(mut state, s) }
+    if state.failed is .Some(why) { fail NoAnswer { why: why.clone() } }
+    a.total = state.total
+    a.skipped = state.skipped
+    let picks = std.mem.take(mut state.picks)
+    a.lines = read_picks(move picks)?
+    for i in 0..q.cuts.len() { a.cuts.push(finish_cut(q.cuts[i], state.cuts[i])) }
+    if q.patterns {
+        a.silent = state.patterns.silent
+        a.patterns = join_patterns(state.patterns, q.step)
+    }
+    a
+}
+
+priv fn Question.merge(q: Question, mut into: State, s: State) {
+    into.total += s.total
+    into.skipped += s.skipped
+    if into.failed is .None { into.failed = s.failed.clone() }
+    for p in s.picks { into.picks.push(p.clone()) }
+    q.sort_picks(mut into.picks)
+    for i in 0..s.cuts.len() {
+        for k in 0..s.cuts[i].counts.len() {
+            let g = into.cuts[i].keys.intern(s.cuts[i].keys.entry(k + 1)).to_u64() - 1
+            if g >= into.cuts[i].counts.len() {
+                into.cuts[i].counts.push(0)
+                for m in 0..into.cuts[i].tallies.len() { into.cuts[i].tallies[m].grow(g + 1) }
+            }
+            into.cuts[i].counts[g] += s.cuts[i].counts[k]
+            for m in 0..s.cuts[i].tallies.len() { into.cuts[i].tallies[m].absorb(g, s.cuts[i].tallies[m], k) }
+        }
+        if into.cuts[i].counts.len() > MOST_GROUPS { into.failed = .Some("There are more than a million different groups. Group by fewer fields, or by a field with fewer values") }
+    }
+    into.patterns.absorb(s.patterns)
+}
+
+/// The groups of a cut, the largest first. With steps of time, they are in the order of time.
+priv fn finish_cut(c: Cut, s: CutState) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for i in 0..s.counts.len() {
+        let b = s.keys.entry(i + 1)
+        let g = Group { at: std.bytes.load_u64_le(b, 0).to_i64() * std.num.max(c.step, 1), count: s.counts[i] }
+        let at: u64 = 8
+        while at < b.len() {
+            let tag = b[at]
+            at += 1
+            let len = read_len(b, mut at)
+            g.keys.push((tag, std.text.from_utf8_lossy(b[at..at + len])))
+            at += len
+        }
+        for m in 0..c.measures.len() { g.values.push(s.tallies[m].result(i, c.measures[m].share)) }
+        out.push(move g)
+    }
+    out.sort_by { a, b => a.at.cmp(b.at).then(b.count.cmp(a.count)).then(cmp_keys(a.keys, b.keys)) }
+    out
+}
+
+priv fn cmp_keys(a: Vec<(u8, str)>, b: Vec<(u8, str)>) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let c = a[i].1.cmp(b[i].1)
+        if c != .Equal { return c }
+    }
+    .Equal
+}
+
+/// Puts patterns together that differ in few words: `user * logged in from Paris` and `… from Rome`.
+priv fn join_patterns(s: PatternState, step: i64) -> Vec<Pattern> {
+    let order: Vec<u64> = [i for i in 0..s.all.len()]
+    order.sort_by { a, b => s.all[b].count.cmp(s.all[a].count).then(a.cmp(b)) }
+    // Only patterns with as many words, that begin alike, are compared.
+    let near: Map<str, Vec<u64>> = Map.new()
+    let texts: Vec<Vec<u8>> = []
+    let tallies: Vec<PatternTally> = []
+    for i in order {
+        let text = s.keys.entry(i + 1)[1..].to_vec()
+        for k in 0..text.len() { if text[k] == HOLE_UUID { text[k] = HOLE } }
+        let words = pieces_of(text)
+        let key = "${words.len()} ${if words.len() > 0 { std.text.from_utf8_lossy(text.view_range(words[0].0, words[0].1)) } else { "" }}"
+        let found: Option<u64> = .None
+        if near.get_view(key) is .Some(list) {
+            for j in list.view_of()[..std.num.min(list.len(), 200)] { if like_each_other(texts[j], text) is .Some(both) {
+                texts[j] = both
+                found = .Some(j)
+                break
+            } }
+        }
+        if found is .Some(j) { tallies[j].absorb(s.all[i]) } else {
+            let _ = near.update_or_insert(move key, { => [texts.len()] }, { mut l => l.push(texts.len()) })
+            texts.push(move text)
+            tallies.push(s.all[i].clone())
+        }
+    }
+    let out: Vec<Pattern> = []
+    for i in 0..texts.len() {
+        let status = tallies[i].status.entries()
+        status.sort_by { a, b => b.1.cmp(a.1).then(a.0.cmp(b.0)) }
+        let steps = tallies[i].steps.entries()
+        steps.sort_by { a, b => a.0.cmp(b.0) }
+        out.push(Pattern { text: texts[i].clone(), count: tallies[i].count, first: tallies[i].first, last: tallies[i].last, sample: tallies[i].sample.clone(), status, steps: [(at * step, n) for (at, n) in steps] })
+    }
+    out.sort_by { a, b => b.count.cmp(a.count).then(a.first.cmp(b.first)) }
+    out
+}
+
+/// Where the words and holes of a pattern are.
+priv fn pieces_of(text: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] >= HOLE_UUID {
+            out.push((at, at + 1))
+            at += 1
+            continue
+        }
+        let stop = at
+        while stop < text.len() && text[stop] < HOLE_UUID { stop += 1 }
+        let part = text[..stop]
+        while next_word(part, at) is .Some(w) {
+            out.push((w.from, w.to))
+            at = w.to
+        }
+        at = stop
+    }
+    out
+}
+
+/// One pattern for both, with holes where they differ, if they differ in less than a third of their words.
+priv fn like_each_other(a: [u8], b: [u8]) -> Option<Vec<u8>> {
+    let x = pieces_of(a)
+    let y = pieces_of(b)
+    if x.len() != y.len() || x.len() < 4 { return .None }
+    let other: u64 = 0
+    for i in 0..x.len() { if !std.bytes.eq(a[x[i].0..x[i].1], b[y[i].0..y[i].1]) { other += 1 } }
+    if other * 3 >= x.len() || other > 3 { return .None }
+    let out: Vec<u8> = []
+    let done: u64 = 0
+    for i in 0..x.len() {
+        out.push_bytes(a[done..x[i].0])
+        if std.bytes.eq(a[x[i].0..x[i].1], b[y[i].0..y[i].1]) { out.push_bytes(a[x[i].0..x[i].1]) } else { out.push(HOLE) }
+        done = x[i].1
+    }
+    out.push_bytes(a[done..])
+    .Some(out)
+}
+
+/// One line by its id.
+pub fn find_line(id: LineId) -> Option<Line> needs { Store, std.sys.Fs, std.tasks.Tasks } fails { NoAnswer } {
+    let q = Question { from: id.ts, to: id.ts + 1, lines: 10_000, total: false }
+    for l in answer(q)?.lines { if l.id == id { return .Some(l.clone()) } }
+    .None
+}

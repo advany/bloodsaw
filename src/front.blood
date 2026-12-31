@@ -1,0 +1,237 @@
+/// The front door: what every address does. Programs send lines to the addresses that they know from Datadog, OpenTelemetry,
+/// Elasticsearch, Loki and Splunk. Everything that reads needs the key, as a cookie in the browser or as a bearer token.
+namespace bloodsaw
+
+/// A request, as far as we care.
+pub struct Ask {
+    pub post: bool
+    pub path: str
+    pub query: str
+    pub now: i64
+    /// The address of this server, as the browser sees it.
+    pub home: str
+}
+
+/// A value from the address, or nothing.
+pub fn Ask.get(a: Ask, key: str) -> str { std.url.query_param(a.query, key) ?? "" }
+
+pub layer Front: http.App needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/health", 1)? }
+    fn handle(mut req: http.Request) -> http.Response { open_door(req) }
+}
+
+priv fn json_text(status: u16, text: str) -> http.Response { http.Response.text(status, text.clone()).with_content_type("application/json") }
+
+/// How Datadog says that something is wrong.
+pub fn errors(status: u16, why: str) -> http.Response { json_text(status, "{\"errors\":[${std.json.encode(why)}]}") }
+
+priv fn own_address(req: http.Request) -> str {
+    let host = req.header("x-forwarded-host") ?? req.header("host") ?? "localhost"
+    let proto = req.header("x-forwarded-proto") ?? "http"
+    "$proto://$host"
+}
+
+priv fn open_door(req: http.Request) -> http.Response needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let path = std.text.from_utf8_lossy(req.path())
+    let method = req.method()
+    if door_of(path, method, req) is .Some(door) { return take(req, door, path) }
+    let ask = Ask { post: method == .Post, path: path.clone(), query: std.text.from_utf8_lossy(req.query()), now: std.time.wall_ns(), home: own_address(req) }
+    if path == "/health" { return http.Response.text(200, "alive\n") }
+    if path.starts_with("/_/") { return file(path[3..].clone(), true) }
+    if path == "/favicon.ico" || path == "/icon.svg" { return file("icon.svg", false) }
+    if elastic_says(path, req) is .Some(text) { return json_text(200, text).with_added_header("X-Elastic-Product", "Elasticsearch") }
+    if path == "/services/collector/health" || path == "/services/collector/health/1.0" { return json_text(200, "{\"text\":\"HEC is healthy\",\"code\":17}") }
+    let key = Desk.read().key
+    if path == "/login" { return login(req, ask, key) }
+    let program = path.starts_with("/api/") || path == "/mcp"
+    let has_key = program && (std.crypto.ct_eq(req.bearer() ?? "", key) || std.crypto.ct_eq(req.header("dd-application-key") ?? "", key))
+    if !has_key && !cookie_ok(req, key) {
+        if program { return errors(401, "This needs your key as a bearer token, or as DD-APPLICATION-KEY. It is on the page Set up") }
+        return see_other("/login?next=${encode(if ask.query.len() > 0 { "$path?${ask.query}" } else { path })}")
+    }
+    // Another website can't press buttons here: browsers say where a request comes from.
+    if method != .Get && !has_key && (req.header("sec-fetch-site") ?? "same-origin") != "same-origin" { return errors(403, "This request comes from another website") }
+    if path == "/mcp" { return mcp_answer(req, ask) }
+    if path.starts_with("/api/") { return api_answer(req, ask) }
+    if path != "/" && path != "/patterns" && path != "/alerts" && path != "/setup" { return http.Response.status(404) }
+    page()
+}
+
+pub fn see_other(to: str) -> http.Response { http.Response.empty(303).with_header("Location", to) }
+
+pub fn encode(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+/// The page. Everything on it is drawn by app.js.
+priv fn page() -> http.Response {
+    http.Response.text(200, "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Bloodsaw</title><link rel=\"icon\" href=\"/icon.svg\"><link rel=\"stylesheet\" href=\"/_/$ASSETS/app.css\"><body><script src=\"/_/$ASSETS/app.js\"></script></body></html>")
+        .with_content_type("text/html; charset=utf-8").with_added_header("Cache-Control", "no-store")
+        .with_added_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
+}
+
+/// A file that is packed in the program. Its address changes when it does, so browsers may keep it.
+priv fn file(name: str, keep: bool) -> http.Response {
+    // `/_/abc123/app.css`: the middle only says which version it is.
+    let cut: Option<u64> = try name.find("/")
+    let real = if cut is .Some(i) { name[i + 1..].clone() } else { name.clone() }
+    let .Some(a) = asset(real) else { return http.Response.status(404) }
+    let r = http.Response.bytes(200, a.bytes).with_content_type(a.kind).with_added_header("Cache-Control", if keep { "public, max-age=31536000, immutable" } else { "public, max-age=3600" })
+    if a.zipped { r.with_added_header("Content-Encoding", "gzip") } else { r }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The key
+
+const COOKIE: str = "bloodsaw="
+
+/// What the cookie holds. It proves that the browser had the key, but isn't the key.
+priv fn cookie_value(key: str) -> str { std.enc.hex_str(std.hash.blake3_keyed(std.hash.blake3(key), "bloodsaw cookie")) }
+
+priv fn cookie_ok(req: http.Request, key: str) -> bool {
+    for part in (req.header("cookie") ?? "").split(";") {
+        let c = part.trim()
+        if c.starts_with(COOKIE) && std.crypto.ct_eq(c[COOKIE.len()..], cookie_value(key)) { return true }
+    }
+    false
+}
+
+priv fn login(req: http.Request, ask: Ask, key: str) -> http.Response {
+    let next = ask.get("next")
+    // Only ever go on to a page of this server.
+    if !next.starts_with("/") || next.starts_with("//") || next.contains("\\") { next = "/" }
+    let given = if ask.post { std.url.query_param(std.text.from_utf8_lossy(req.body_bytes()), "key") ?? "" } else { ask.get("key") }
+    if given.len() == 0 || !std.crypto.ct_eq(given.trim(), key) {
+        let wrong = given.len() > 0
+        return http.Response.text(if wrong { 403 } else { 200 }, "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Bloodsaw</title><link rel=\"icon\" href=\"/icon.svg\"><link rel=\"stylesheet\" href=\"/_/$ASSETS/app.css\"><body class=\"door\"><form method=\"post\" action=\"/login?next=${encode(next)}\"><img src=\"/icon.svg\" alt=\"\"><h1>Bloodsaw</h1><label for=\"key\">Your key</label><input id=\"key\" name=\"key\" type=\"password\" autofocus autocomplete=\"current-password\">${if wrong { "<p class=\"bad\">That isn't the key. Bloodsaw prints it when it starts.</p>" } else { "" }}<button>Open</button></form></body></html>")
+            .with_content_type("text/html; charset=utf-8").with_added_header("Cache-Control", "no-store")
+    }
+    let secure = if (req.header("x-forwarded-proto") ?? "") == "https" { "; Secure" } else { "" }
+    see_other(next).with_added_header("Set-Cookie", "$COOKIE${cookie_value(key)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000$secure")
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Taking lines
+
+/// Which kind of sender uses an address, if it is one for lines.
+priv fn door_of(path: str, method: http.Method, req: http.Request) -> Option<u8> {
+    let p = if path.len() > 1 && path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() }
+    // Splunk's senders ask first whether the address is there.
+    if method == .Options { return if p.starts_with("/services/collector") { .Some(KIND_SPLUNK) } else { .None } }
+    if method != .Post && method != .Put { return .None }
+    let protobuf = (req.header("content-type") ?? "").contains("protobuf")
+    match p {
+        "/api/v2/logs" | "/v1/input" => .Some(KIND_DATADOG)
+        "/v1/logs" => .Some(if protobuf { KIND_OTLP } else { KIND_OTLP_JSON })
+        "/loki/api/v1/push" | "/api/prom/push" => .Some(if (req.header("content-type") ?? "").contains("json") { KIND_LOKI_JSON } else { KIND_LOKI })
+        "/services/collector" | "/services/collector/event" | "/services/collector/event/1.0" => .Some(KIND_SPLUNK)
+        "/services/collector/raw" | "/services/collector/raw/1.0" => .Some(KIND_SPLUNK_RAW)
+        "/lines" => .Some(KIND_LINES)
+        _ => if p.ends_with("/_bulk") { .Some(KIND_BULK) } else if p.starts_with("/v1/input/") { .Some(KIND_DATADOG) } else { .None }
+    }
+}
+
+/// The key that a sender gives, wherever its kind puts it.
+priv fn sent_key(req: http.Request, path: str) -> str {
+    if req.header("dd-api-key") is .Some(k) { return k }
+    if path.starts_with("/v1/input/") { return path[10..].clone() }
+    let auth = req.header("authorization") ?? ""
+    for word in ["Bearer ", "Splunk ", "ApiKey "] { if auth.starts_with(word) { return auth[word.len()..].trim().clone() } }
+    if auth.starts_with("Basic ") {
+        // The password is the key. The name can be anything.
+        let raw: Option<Vec<u8>> = try std.enc.base64_decode_vec(auth[6..].trim(), .Standard)
+        let both = std.text.from_utf8_lossy(raw ?? [])
+        let cut: Option<u64> = try both.find(":")
+        if cut is .Some(i) { return both[i + 1..].clone() }
+    }
+    std.url.query_param(std.text.from_utf8_lossy(req.query()), "dd-api-key") ?? ""
+}
+
+priv fn packing(req: http.Request) -> Option<u8> {
+    match (req.header("content-encoding") ?? "").trim() {
+        "" | "identity" => .Some(PACKED_NONE)
+        "gzip" => .Some(PACKED_GZIP)
+        "zstd" => .Some(PACKED_ZSTD)
+        "snappy" => .Some(PACKED_SNAPPY)
+        "deflate" => .Some(PACKED_DEFLATE)
+        _ => .None
+    }
+}
+
+priv fn take(req: http.Request, kind: u8, path: str) -> http.Response needs { Store, Desk, std.sys.Clock } {
+    if req.method() == .Options { return http.Response.empty(200) }
+    let want = Desk.read().send_key
+    if want.len() > 0 && !std.crypto.ct_eq(sent_key(req, path), want) { return refused(kind, Refused { status: 403, why: "This key isn't the one that Bloodsaw takes lines with. It is on the page Set up" }) }
+    let .Some(packed) = packing(req) else { return refused(kind, Refused { status: 415, why: "Bloodsaw unpacks gzip, zstd, snappy and deflate, and not ${req.header("content-encoding") ?? ""}" }) }
+    // Loki's Protobuf is always packed with snappy, and doesn't say so.
+    if kind == KIND_LOKI && packed == PACKED_NONE { packed = PACKED_SNAPPY }
+    let t0 = std.perf.now_ns()
+    let d = Delivery { kind, packed, now: std.time.wall_ns(), extra: std.text.from_utf8_lossy(req.query()) }
+    match try Store.add(req.body_bytes(), d) {
+        .Err(e) => refused(kind, e)
+        .Ok(_) => match kind {
+            KIND_DATADOG => json_text(if path.starts_with("/v1") { 200 } else { 202 }, "{}")
+            KIND_OTLP => http.Response.bytes(200, []).with_content_type("application/x-protobuf")
+            KIND_OTLP_JSON => json_text(200, "{\"partialSuccess\":{}}")
+            KIND_BULK => json_text(200, bulk_answer(req.body_bytes(), packed, (std.perf.now_ns() - t0) / 1_000_000)).with_added_header("X-Elastic-Product", "Elasticsearch")
+            KIND_LOKI | KIND_LOKI_JSON => http.Response.no_content()
+            KIND_SPLUNK | KIND_SPLUNK_RAW => json_text(200, "{\"text\":\"Success\",\"code\":0}")
+            _ => json_text(200, "{}")
+        }
+    }
+}
+
+/// Says no, in the way that the sender understands.
+priv fn refused(kind: u8, e: Refused) -> http.Response {
+    let why = std.json.encode(e.why)
+    // What the senders' own servers would say: a wrong key, too busy, or a mistake.
+    let codes: [u64; 3] = if kind == KIND_OTLP || kind == KIND_OTLP_JSON { [7, 14, 3] } else { [4, 9, 6] }
+    let code = if e.status == 403 { codes[0] } else if e.status == 503 { codes[1] } else { codes[2] }
+    let r = match kind {
+        KIND_BULK => json_text(e.status, "{\"error\":{\"type\":\"${if e.status == 403 { "security_exception" } else { "illegal_argument_exception" }}\",\"reason\":$why},\"status\":${e.status}}").with_added_header("X-Elastic-Product", "Elasticsearch")
+        KIND_SPLUNK | KIND_SPLUNK_RAW => json_text(e.status, "{\"text\":$why,\"code\":$code}")
+        KIND_OTLP | KIND_OTLP_JSON => json_text(e.status, "{\"code\":$code,\"message\":$why}")
+        _ => errors(e.status, e.why)
+    }
+    if e.status == 503 { r.with_added_header("Retry-After", "30") } else { r }
+}
+
+/// What Elasticsearch says about each document of a `_bulk` request.
+priv fn bulk_answer(body: [u8], packed: u8, ms: u64) -> str {
+    let open: Vec<u8> = []
+    if packed != PACKED_NONE { let _ = unpack(body, packed, mut open) }
+    let b: [u8] = if packed != PACKED_NONE { open } else { body }
+    let out = std.bytes.Bytes.new()
+    let bad = false
+    let at: u64 = 0
+    let n: u64 = 0
+    loop {
+        let next: Option<Option<BulkItem>> = try next_bulk(b, mut at)
+        let .Some(item) = next ?? .None else { break }
+        if n > 0 { out.push_byte(',') }
+        n += 1
+        out.push_str("{\"${item.op}\":{\"_index\":${std.json.encode(item.index)},\"_id\":${std.json.encode(if item.id.len() > 0 { item.id } else { "$n" })},")
+        if item.why.len() > 0 {
+            bad = true
+            out.push_str("\"status\":400,\"error\":{\"type\":\"illegal_argument_exception\",\"reason\":${std.json.encode(item.why)}}}}")
+        } else { out.push_str("\"_version\":1,\"result\":\"created\",\"_shards\":{\"total\":1,\"successful\":1,\"failed\":0},\"_seq_no\":0,\"_primary_term\":1,\"status\":201}}") }
+    }
+    "{\"took\":$ms,\"errors\":$bad,\"items\":[${std.bytes.Bytes.into_str_lossy(move out)}]}"
+}
+
+/// What senders for Elasticsearch ask before they begin. They want to know its version, and whether their templates are there.
+priv fn elastic_says(path: str, req: http.Request) -> Option<str> {
+    let agent = std.text.ascii_lower_str(req.header("user-agent") ?? "")
+    let named = path == "/elastic" || path.starts_with("/elastic/")
+    let p = if named { path[8..].clone() } else { path.clone() }
+    if p == "/" || p == "" {
+        if !named && !agent.contains("elastic") && !agent.contains("beat") && !agent.contains("logstash") { return .None }
+        return .Some("{\"name\":\"bloodsaw\",\"cluster_name\":\"bloodsaw\",\"cluster_uuid\":\"bloodsaw\",\"version\":{\"number\":\"8.17.0\",\"build_flavor\":\"default\",\"build_type\":\"tar\",\"build_hash\":\"0\",\"build_date\":\"2026-12-31T00:00:00Z\",\"build_snapshot\":false,\"lucene_version\":\"9.12.0\",\"minimum_wire_compatibility_version\":\"7.17.0\",\"minimum_index_compatibility_version\":\"7.0.0\"},\"tagline\":\"You Know, for Search\"}")
+    }
+    if p.starts_with("/_license") { return .Some("{\"license\":{\"status\":\"active\",\"uid\":\"bloodsaw\",\"type\":\"basic\",\"mode\":\"basic\",\"issued_to\":\"bloodsaw\",\"issuer\":\"bloodsaw\",\"max_nodes\":1000}}") }
+    // There are no templates, policies and pipelines here, and none are needed.
+    for x in ["/_ilm", "/_index_template", "/_component_template", "/_template", "/_ingest", "/_nodes", "/_cluster", "/_data_stream", "/_xpack", "/_alias", "/_cat", "/_security"] { if p.starts_with(x) { return .Some("{\"acknowledged\":true}") } }
+    .None
+}

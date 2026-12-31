@@ -1,0 +1,84 @@
+/// A block is made of frames. Each frame is squeezed by itself, so a question only opens the ones it needs.
+namespace bloodsaw
+
+/// Small things share a frame until it has this many bytes.
+const FRAME: u64 = 128 * 1024
+
+/// Where something is: in which frame, and which of its bytes.
+@derive(Copy)
+pub struct Place { pub frame: u32 = 0, pub at: u32 = 0, pub len: u32 = 0 }
+
+/// Where a frame is in the block. If `len` and `raw` are the same, it wasn't squeezed.
+@derive(Copy)
+pub struct Frame { pub at: u32, pub len: u32, pub raw: u32, pub crc: u32 }
+
+pub struct Frames {
+    /// The block so far.
+    pub out: Vec<u8> = []
+    pub table: Vec<Frame> = []
+    priv open: Vec<u8> = []
+    priv zstd: std.compress.zstd.CompressScratch = std.compress.zstd.CompressScratch.new()
+    priv small: Vec<u8> = []
+}
+
+const HOW: std.compress.zstd.EncodeOptions = std.compress.zstd.EncodeOptions { window_log: 20, checksum: false, content_size: .Some(0) }
+
+/// Squeezes bytes if that makes them at least a tenth smaller. Then it says so.
+pub fn squeeze(from: [u8], mut to: Vec<u8>, mut zstd: std.compress.zstd.CompressScratch) -> bool {
+    to.clear()
+    if from.len() < 64 { return false }
+    let _ = std.compress.zstd.compress_options_with_scratch_into(from, HOW, mut zstd, mut to)
+    to.len() < from.len() - from.len() / 10
+}
+
+/// Adds bytes to the open frame, or to one of their own if there are many.
+pub fn Frames.add(mut f: Frames, bytes: [u8]) -> Place {
+    if f.open.len() + bytes.len() > FRAME && f.open.len() > 0 { f.close() }
+    let place = Place { frame: f.table.len().to_u32(), at: f.open.len().to_u32(), len: bytes.len().to_u32() }
+    f.open.push_bytes(bytes)
+    place
+}
+
+/// Whatever comes next goes in another frame.
+pub fn Frames.close(mut f: Frames) {
+    if f.open.len() == 0 { return }
+    let at = f.out.len().to_u32()
+    let raw = f.open.len().to_u32()
+    if squeeze(f.open, mut f.small, mut f.zstd) {
+        f.out.push_bytes(f.small)
+        f.table.push(Frame { at, len: f.small.len().to_u32(), raw, crc: std.hash.crc32c(f.small) })
+    } else {
+        f.out.push_bytes(f.open)
+        f.table.push(Frame { at, len: raw, raw, crc: std.hash.crc32c(f.open) })
+    }
+    f.open.clear()
+}
+
+/// A frame as it is in the file, opened.
+pub fn open_frame(b: [u8], f: Frame, mut zstd: std.compress.zstd.DecompressScratch, mut to: Vec<u8>) -> bool {
+    to.clear()
+    if b.len() != f.len.to_u64() || std.hash.crc32c(b) != f.crc { return false }
+    if f.len == f.raw {
+        to.push_bytes(b)
+        return true
+    }
+    let n: Option<u64> = try std.compress.zstd.decompress_with_scratch_into(b, f.raw.to_u64(), mut zstd, mut to)
+    n == .Some(f.raw.to_u64())
+}
+
+test "frames come back, and small things share one" {
+    let f = Frames {}
+    let a = f.add("hello")
+    let long: Vec<u8> = [(i / 1000).to_u8() for i in 0..200_000u64]
+    let b = f.add("world")
+    let c = f.add(long)
+    f.close()
+    assert a.frame == 0 && b.frame == 0 && b.at == 5 && c.frame == 1 && c.at == 0 && f.table.len() == 2
+    assert f.table[0].len == f.table[0].raw && f.table[1].len < 5000
+    let zstd = std.compress.zstd.DecompressScratch.new()
+    let back: Vec<u8> = []
+    let from = f.table[1].at.to_u64()
+    assert open_frame(f.out.view_range(from, from + f.table[1].len.to_u64()), f.table[1], mut zstd, mut back) && back == long
+    f.out[from + 5] = f.out[from + 5] ^ 1
+    assert !open_frame(f.out.view_range(from, from + f.table[1].len.to_u64()), f.table[1], mut zstd, mut back)
+}

@@ -1,0 +1,934 @@
+/// What programs send, and how each of them says it. `draft.blood` makes lines of it.
+namespace bloodsaw
+
+// These numbers are in the logs on disk, so they never change.
+/// The Datadog Agent, and everything that sends to Datadog's own address.
+pub const KIND_DATADOG: u8 = 1
+/// OpenTelemetry, as JSON and as Protobuf.
+pub const KIND_OTLP_JSON: u8 = 2
+pub const KIND_OTLP: u8 = 3
+/// `_bulk` of Elasticsearch: Filebeat, Fluent Bit, Vector and Logstash.
+pub const KIND_BULK: u8 = 4
+/// Loki, as JSON and as Protobuf: Promtail, Alloy.
+pub const KIND_LOKI_JSON: u8 = 5
+pub const KIND_LOKI: u8 = 6
+/// Splunk's HTTP Event Collector, with events and with plain text.
+pub const KIND_SPLUNK: u8 = 7
+pub const KIND_SPLUNK_RAW: u8 = 8
+/// Messages of syslog, each with its length in front.
+pub const KIND_SYSLOG: u8 = 9
+/// Lines of a file, as text or as JSON.
+pub const KIND_LINES: u8 = 10
+
+pub const PACKED_NONE: u8 = 0
+pub const PACKED_GZIP: u8 = 1
+pub const PACKED_ZSTD: u8 = 2
+pub const PACKED_SNAPPY: u8 = 3
+pub const PACKED_DEFLATE: u8 = 4
+
+/// The most that a request may be after unpacking.
+const MAX_OPEN: u64 = 200_000_000
+
+priv fn wrong(why: str) -> Refused { Refused { status: 400, why: why.clone() } }
+
+/// Unpacks a body, if it is packed.
+priv fn unpack(body: [u8], packed: u8, mut out: Vec<u8>) -> bool {
+    match packed {
+        PACKED_GZIP => (try std.compress.gzip.decompress_into(body, MAX_OPEN, mut out)).is_ok()
+        PACKED_ZSTD => (try std.compress.zstd.decompress_into(body, MAX_OPEN, mut out)).is_ok()
+        PACKED_SNAPPY => (try snappy.decompress_into(body, MAX_OPEN, mut out)).is_ok()
+        PACKED_DEFLATE => (try std.compress.deflate.inflate_zlib_into(body, std.compress.deflate.Options { max_out: MAX_OPEN }, mut out)).is_ok()
+        _ => false
+    }
+}
+
+/// Adds the lines of a request to a table.
+pub fn read_delivery(mut t: Table, body: [u8], d: Delivery) fails { Refused } {
+    let open: Vec<u8> = []
+    if d.packed != PACKED_NONE { if !unpack(body, d.packed, mut open) { fail wrong("The body can't be unpacked") } }
+    let b: [u8] = if d.packed != PACKED_NONE { open } else { body }
+    t.raw += b.len()
+    // Protobuf isn't text, but the texts in it are.
+    let clean: Vec<u8> = []
+    if d.kind != KIND_OTLP && d.kind != KIND_LOKI && !std.bytes.is_valid_utf8(b) {
+        clean.push_str(std.text.from_utf8_lossy(b))
+        b = clean
+    }
+    let line = Draft { now: d.now }
+    try {
+        match d.kind {
+            KIND_DATADOG => read_datadog(mut t, mut line, b, d.extra)?
+            KIND_OTLP_JSON => read_otlp_json(mut t, mut line, b)?
+            KIND_OTLP => read_otlp(mut t, mut line, b)?
+            KIND_BULK => read_bulk(mut t, mut line, b)?
+            KIND_LOKI_JSON => read_loki_json(mut t, mut line, b)?
+            KIND_LOKI => read_loki(mut t, mut line, b)?
+            KIND_SPLUNK => read_splunk(mut t, mut line, b, d.extra)?
+            KIND_SPLUNK_RAW | KIND_LINES => read_lines(mut t, mut line, b, d.extra)?
+            KIND_SYSLOG => read_syslog(mut t, mut line, b)?
+            _ => fail wrong("Nobody knows this kind of request")
+        }
+    } catch {
+        std.json.Bad { .. } => fail wrong("The body isn't valid JSON of the kind that this address takes")
+        Refused { status, why } => fail Refused { status, why }
+    }
+}
+
+/// Starts a line, unless there are too many already.
+priv fn begin(mut t: Table, mut line: Draft) fails { Refused } {
+    if t.rows() >= MAX_ROWS { fail Refused { status: 413, why: TOO_MANY } }
+    line.start(mut t)
+}
+
+/// A parameter in the address.
+priv fn param(extra: str, key: str) -> str { if extra.len() == 0 { "" } else { std.url.query_param(extra, key) ?? "" } }
+
+// ---------------------------------------------------------------------------------------------------------
+// Datadog
+
+/// A list of objects, one object, objects after each other, or lines of text.
+priv fn read_datadog(mut t: Table, mut line: Draft, b: [u8], extra: str) fails { std.json.Bad, Refused } {
+    let s = std.bytes.trim_ascii(b)
+    if s.len() == 0 { return }
+    if s[0] != '{' && s[0] != '[' {
+        read_lines(mut t, mut line, b, extra)?
+        return
+    }
+    let p = std.json.Pull.new(s)
+    while p.next_doc()? is .Some(kind) {
+        if kind is .Array {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(k) {
+                if !(k is .Object) { fail wrong("A list for this address holds objects, such as {\"message\":\"…\"}") }
+                datadog_line(mut t, mut line, mut p, extra)?
+            }
+        } else if kind is .Object { datadog_line(mut t, mut line, mut p, extra)? } else { fail wrong("This address takes objects, such as {\"message\":\"…\"}") }
+    }
+}
+
+priv fn datadog_line(mut t: Table, mut line: Draft, mut p: std.json.Pull, extra: str) fails { std.json.Bad, Refused } {
+    begin(mut t, mut line)?
+    let key = std.bytes.Bytes.new()
+    let text = std.bytes.Bytes.new()
+    p.enter_object()?
+    while p.next_field_key_bytes(mut key)? is .Some(name) {
+        let kind = p.peek_kind()?
+        let known: u64 = match std.bytes.to_str(name) ?? "" { "message" => 1, "status" => 2, "timestamp" => 3, "hostname" => 4, "service" => 5, "ddsource" => 6, "ddtags" => 7, _ => 0 }
+        if known == 3 && !(kind is .Null) {
+            let raw = p.read_raw()?
+            let v = std.bytes.trim_ascii(raw)
+            if v.len() > 2 && v[0] == '"' { v = v[1..v.len() - 1] }
+            if parse_time(v, line.now) is .Some(ts) { line.sender_time(mut t, ts) } else { line.field(mut t, "timestamp", TAG_STR, v) }
+            continue
+        }
+        if known == 0 || !(kind is .Str) {
+            let own = name.to_vec()
+            line.any_field(mut t, own, mut p)?
+            continue
+        }
+        let v = p.read_str_bytes(mut text)?
+        match known {
+            1 => line.message(mut t, v)
+            2 => line.sender_status(std.text.from_utf8_lossy(v))
+            4 => line.fixed(mut t, COL_HOST, v)
+            5 => line.fixed(mut t, COL_SERVICE, v)
+            6 => line.fixed(mut t, COL_SOURCE, v)
+            _ => line.tags(mut t, v)
+        }
+    }
+    if !t.is_blank() && extra.len() > 0 { said_in_address(mut t, mut line, extra) }
+    line.finish(mut t)
+}
+
+/// What the address says about every line in the request.
+priv fn said_in_address(mut t: Table, mut line: Draft, extra: str) {
+    line.fixed(mut t, COL_SERVICE, param(extra, "service"))
+    line.fixed(mut t, COL_SOURCE, param(extra, "ddsource"))
+    line.fixed(mut t, COL_HOST, param(extra, "hostname"))
+    line.tags(mut t, param(extra, "ddtags"))
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Files
+
+/// One line of a file after another. A line without a time has that of the line before, so a stack trace stays together.
+priv fn read_lines(mut t: Table, mut line: Draft, b: [u8], extra: str) fails { Refused } {
+    let service = param(extra, "service")
+    let source = param(extra, "ddsource")
+    let host = param(extra, "hostname")
+    let tags = param(extra, "ddtags")
+    let file = param(extra, "file")
+    if source.len() == 0 { source = param(extra, "sourcetype") }
+    if host.len() == 0 { host = param(extra, "host") }
+    line.look_for_time = true
+    let start = t.rows()
+    let last = line.now
+    let known = false
+    let at: u64 = 0
+    while at < b.len() {
+        let from = at
+        let end = std.bytes.next_line(b, mut at)
+        let text = b[from..end]
+        if std.bytes.trim_ascii(text).len() == 0 { continue }
+        begin(mut t, mut line)?
+        line.sender_time(mut t, last)
+        line.message(mut t, text)
+        line.fixed(mut t, COL_SERVICE, service)
+        line.fixed(mut t, COL_SOURCE, source)
+        line.fixed(mut t, COL_HOST, host)
+        if tags.len() > 0 { line.tags(mut t, tags) }
+        if file.len() > 0 { line.tag(mut t, "filename", file) }
+        if line.has_time() {
+            last = t.ts[t.ts.len() - 1]
+            // Those that came before the first time get that one too.
+            if !known { for i in start..t.rows() { t.ts[i] = last } }
+            known = true
+        }
+        line.finish(mut t)
+    }
+    line.look_for_time = false
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// OpenTelemetry
+
+/// What a severity number means: 1 to 4 trace, 5 to 8 debug, 9 to 12 info, 13 to 16 warn, 17 to 20 error, 21 to 24 fatal.
+priv fn otlp_level(n: u64) -> str { if n == 0 { "" } else if n < 9 { "debug" } else if n < 13 { "info" } else if n < 17 { "warn" } else if n < 21 { "error" } else { "emergency" } }
+
+/// Where an attribute of a resource goes. The most common ones are the fields that Datadog has for them.
+priv fn resource_field(mut t: Table, mut line: Draft, key: [u8], tag: u8, text: [u8]) {
+    match std.bytes.to_str(key) ?? "" {
+        "service.name" => line.fixed(mut t, COL_SERVICE, text)
+        "host.name" => line.fixed(mut t, COL_HOST, text)
+        "deployment.environment" | "deployment.environment.name" => line.tag(mut t, "env", text)
+        "service.version" => line.tag(mut t, "version", text)
+        _ => line.field(mut t, key, tag, text)
+    }
+}
+
+/// A value of OpenTelemetry's JSON: `{"stringValue":"x"}`. Lists become JSON, and objects become fields.
+priv fn otlp_value(mut t: Table, mut line: Draft, name: [u8], v: std.json.Cursor, resource: bool) fails { std.json.Bad } {
+    let c = v
+    if c.opt_field("stringValue")? is .Some(x) {
+        let s = x.as_str()?
+        if resource { resource_field(mut t, mut line, name, TAG_STR, s) } else { line.field(mut t, name, TAG_STR, s) }
+    } else if c.opt_field("intValue")? is .Some(x) {
+        // Whole numbers are texts in this JSON.
+        let raw = std.bytes.trim_ascii(x.raw()?)
+        line.field(mut t, name, TAG_NUM, if raw.len() > 2 && raw[0] == '"' { raw[1..raw.len() - 1] } else { raw })
+    } else if c.opt_field("doubleValue")? is .Some(x) {
+        line.field(mut t, name, TAG_NUM, std.bytes.trim_ascii(x.raw()?))
+    } else if c.opt_field("boolValue")? is .Some(x) {
+        line.field(mut t, name, TAG_BOOL, std.bytes.trim_ascii(x.raw()?))
+    } else if c.opt_field("kvlistValue")? is .Some(x) {
+        if x.opt_field("values")? is .Some(list) {
+            let e = list
+            while e.next_elem()? is .Some(pair) {
+                let path = name.to_vec()
+                path.push('.')
+                path.push_str(pair.field("key")?.as_str()?)
+                if pair.opt_field("value")? is .Some(inner) { otlp_value(mut t, mut line, path, inner, false)? }
+            }
+        }
+    } else if c.opt_field("arrayValue")? is .Some(_) {
+        let out = std.bytes.Bytes.new()
+        otlp_json(v, mut out)?
+        line.field(mut t, name, TAG_JSON, out)
+    } else if c.opt_field("bytesValue")? is .Some(x) { line.field(mut t, name, TAG_STR, x.as_str()?) }
+}
+
+/// Such a value as plain JSON.
+priv fn otlp_json(v: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    if v.opt_field("arrayValue")? is .Some(x) {
+        out.push_byte('[')
+        if x.opt_field("values")? is .Some(list) {
+            let e = list
+            let n: u64 = 0
+            while e.next_elem()? is .Some(inner) {
+                if n > 0 { out.push_byte(',') }
+                otlp_json(inner, mut out)?
+                n += 1
+            }
+        }
+        out.push_byte(']')
+    } else if v.opt_field("kvlistValue")? is .Some(x) {
+        out.push_byte('{')
+        if x.opt_field("values")? is .Some(list) {
+            let e = list
+            let n: u64 = 0
+            while e.next_elem()? is .Some(pair) {
+                if n > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, pair.field("key")?.as_str()?)
+                out.push_byte(':')
+                if pair.opt_field("value")? is .Some(inner) { otlp_json(inner, mut out)? } else { out.push_str("null") }
+                n += 1
+            }
+        }
+        out.push_byte('}')
+    } else if v.opt_field("intValue")? is .Some(x) {
+        let raw = std.bytes.trim_ascii(x.raw()?)
+        out.push_bytes(if raw.len() > 2 && raw[0] == '"' { raw[1..raw.len() - 1] } else { raw })
+    } else {
+        for key in ["stringValue", "doubleValue", "boolValue", "bytesValue"] {
+            if v.opt_field(key)? is .Some(x) {
+                out.push_bytes(std.bytes.trim_ascii(x.raw()?))
+                return
+            }
+        }
+        out.push_str("null")
+    }
+}
+
+priv fn otlp_pairs(mut t: Table, mut line: Draft, list: std.json.Cursor, resource: bool) fails { std.json.Bad } {
+    let e = list
+    while e.next_elem()? is .Some(pair) {
+        let key = pair.field("key")?.as_str()?
+        if pair.opt_field("value")? is .Some(v) { otlp_value(mut t, mut line, key, v, resource)? }
+    }
+}
+
+priv fn read_otlp_json(mut t: Table, mut line: Draft, b: [u8]) fails { std.json.Bad, Refused } {
+    let root = std.json.Cursor.new(b)
+    // Reading it as a whole first says whether it is JSON at all.
+    let all = std.json.Pull.new(b)
+    all.skip_value()?
+    let .Some(resources) = root.opt_field("resourceLogs")? else {
+        if root.opt_field("resourceSpans")?.is_some() || root.opt_field("resourceMetrics")?.is_some() { fail wrong("Bloodsaw takes logs, and no traces or metrics") }
+        return
+    }
+    while resources.next_elem()? is .Some(r) {
+        let about: Option<std.json.Cursor> = if r.opt_field("resource")? is .Some(x) { x.opt_field("attributes")? } else { .None }
+        let .Some(scopes) = r.opt_field("scopeLogs")? else { continue }
+        while scopes.next_elem()? is .Some(s) {
+            let scope = if s.opt_field("scope")? is .Some(x) { if x.opt_field("name")? is .Some(n) { n.as_str()? } else { "" } } else { "" }
+            let .Some(records) = s.opt_field("logRecords")? else { continue }
+            while records.next_elem()? is .Some(rec) {
+                begin(mut t, mut line)?
+                let when: Option<i64> = .None
+                for key in ["timeUnixNano", "observedTimeUnixNano"] {
+                    if when is .Some(_) { break }
+                    if rec.opt_field(key)? is .Some(x) {
+                        let raw = std.bytes.trim_ascii(x.raw()?)
+                        when = time_of_digits(if raw.len() > 2 && raw[0] == '"' { raw[1..raw.len() - 1] } else { raw })
+                    }
+                }
+                if when is .Some(ts) { line.sender_time(mut t, ts) }
+                if rec.opt_field("body")? is .Some(body) {
+                    if body.opt_field("stringValue")? is .Some(x) { line.message(mut t, x.as_str()?) } else if body.opt_field("kvlistValue")? is .Some(x) {
+                        if x.opt_field("values")? is .Some(list) { otlp_pairs(mut t, mut line, list, false)? }
+                    } else {
+                        let out = std.bytes.Bytes.new()
+                        otlp_json(body, mut out)?
+                        line.message(mut t, out)
+                    }
+                }
+                let level = if rec.opt_field("severityNumber")? is .Some(x) && x.kind()? is .Number { otlp_level(x.as_u64()?) } else { "" }
+                let text = if rec.opt_field("severityText")? is .Some(x) { x.as_str()? } else { "" }
+                if level.len() > 0 { line.sure_status(level) } else if text.len() > 0 { line.sure_status(status_of(text)) }
+                if about is .Some(list) { otlp_pairs(mut t, mut line, list, true)? }
+                if rec.opt_field("attributes")? is .Some(list) { otlp_pairs(mut t, mut line, list, false)? }
+                if rec.opt_field("traceId")? is .Some(x) { line.trace_id(mut t, x.as_str()?) }
+                if rec.opt_field("spanId")? is .Some(x) { line.span_id(mut t, x.as_str()?) }
+                if rec.opt_field("eventName")? is .Some(x) { let name = x.as_str()?; if name.len() > 0 { line.field(mut t, "event.name", TAG_STR, name) } }
+                if scope.len() > 0 { line.field(mut t, "otel.scope.name", TAG_STR, scope) }
+                line.finish(mut t)
+            }
+        }
+    }
+}
+
+// Protobuf: numbered fields, each with a few bits that say how long it is.
+
+/// A field: its number, and its bytes or its number.
+@derive(Copy)
+priv struct Wire { no: u64, from: u64 = 0, to: u64 = 0, x: u64 = 0 }
+
+@overflow(wrap)
+priv fn next_wire(b: [u8], mut at: u64, end: u64) -> Option<Wire> fails { Refused } {
+    if at >= end { return .None }
+    let head = read_varint(b, mut at, end)?
+    let no = head >> 3
+    let kind = head & 7
+    if kind == 0 { return .Some(Wire { no, x: read_varint(b, mut at, end)? }) }
+    let len: u64 = if kind == 1 { 8 } else if kind == 5 { 4 } else if kind == 2 { read_varint(b, mut at, end)? } else { fail wrong("The body isn't Protobuf of the kind that this address takes") }
+    if len > end - at { fail wrong("The body ends too early") }
+    let w = Wire { no, from: at, to: at + len }
+    if kind == 1 { w.x = std.bytes.load_u64_le(b, at) }
+    if kind == 5 { w.x = std.bytes.load_u32_le(b, at).to_u64() }
+    at += len
+    .Some(w)
+}
+
+@overflow(wrap)
+priv fn read_varint(b: [u8], mut at: u64, end: u64) -> u64 fails { Refused } {
+    let x: u64 = 0
+    let shift: u64 = 0
+    while at < end && shift < 64 {
+        let c = b[at].to_u64()
+        at += 1
+        x = x | (c & 127) << shift
+        if c < 128 { return x }
+        shift += 7
+    }
+    fail wrong("The body isn't Protobuf of the kind that this address takes")
+}
+
+/// A text in Protobuf. It should be UTF-8, but nothing makes sure of that.
+priv fn clean_text(b: [u8], mut scratch: Vec<u8>) -> [u8] from { b, scratch } {
+    if std.bytes.is_valid_utf8(b) { return b }
+    scratch.clear()
+    scratch.push_str(std.text.from_utf8_lossy(b))
+    scratch.view_of()
+}
+
+/// `AnyValue`: a text, a yes or no, a whole number, a number, a list, an object or bytes.
+priv fn wire_value(mut t: Table, mut line: Draft, name: [u8], b: [u8], from: u64, to: u64, resource: bool) fails { Refused } {
+    let at = from
+    let scratch: Vec<u8> = []
+    while next_wire(b, mut at, to)? is .Some(w) {
+        match w.no {
+            1 => {
+                let s = clean_text(b[w.from..w.to], mut scratch)
+                if resource { resource_field(mut t, mut line, name, TAG_STR, s) } else { line.field(mut t, name, TAG_STR, s) }
+            }
+            2 => line.field(mut t, name, TAG_BOOL, if w.x == 0 { "false" } else { "true" })
+            3 => line.field(mut t, name, TAG_NUM, "${w.x.to_i64()}")
+            4 => line.field(mut t, name, TAG_NUM, show_f64(std.f64.from_bits(w.x)))
+            5 => {
+                let out = std.bytes.Bytes.new()
+                wire_json(b, from, to, mut out)?
+                line.field(mut t, name, TAG_JSON, out)
+            }
+            6 => {
+                let inner = w.from
+                while next_wire(b, mut inner, w.to)? is .Some(pair) { if pair.no == 1 { wire_pair(mut t, mut line, name, b, pair.from, pair.to, false)? } }
+            }
+            _ => line.field(mut t, name, TAG_STR, std.enc.base64_str(b[w.from..w.to], .Standard))
+        }
+    }
+}
+
+/// A number as JSON has it: `12`, and not `12.0`.
+pub fn show_f64(x: f64) -> str {
+    if x.is_nan() || x.is_infinite() { return "0" }
+    let s = "$x"
+    if s.ends_with(".0") { s[..s.len() - 2].clone() } else { s }
+}
+
+/// `KeyValue`, with the name of what it is in.
+priv fn wire_pair(mut t: Table, mut line: Draft, above: [u8], b: [u8], from: u64, to: u64, resource: bool) fails { Refused } {
+    let name = above.to_vec()
+    if name.len() > 0 { name.push('.') }
+    let value: Option<Wire> = .None
+    let at = from
+    while next_wire(b, mut at, to)? is .Some(w) {
+        if w.no == 1 {
+            let scratch: Vec<u8> = []
+            name.push_bytes(clean_text(b[w.from..w.to], mut scratch))
+        } else if w.no == 2 { value = .Some(w) }
+    }
+    if value is .Some(w) { wire_value(mut t, mut line, name, b, w.from, w.to, resource)? }
+}
+
+/// A value as JSON.
+priv fn wire_json(b: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) fails { Refused } {
+    let at = from
+    let any = false
+    while next_wire(b, mut at, to)? is .Some(w) {
+        any = true
+        match w.no {
+            1 => std.json.push_str(mut out, std.text.from_utf8_lossy(b[w.from..w.to]))
+            2 => out.push_str(if w.x == 0 { "false" } else { "true" })
+            3 => out.push_i64(w.x.to_i64())
+            4 => out.push_str(show_f64(std.f64.from_bits(w.x)))
+            5 => {
+                out.push_byte('[')
+                let inner = w.from
+                let n: u64 = 0
+                while next_wire(b, mut inner, w.to)? is .Some(x) {
+                    if n > 0 { out.push_byte(',') }
+                    wire_json(b, x.from, x.to, mut out)?
+                    n += 1
+                }
+                out.push_byte(']')
+            }
+            6 => {
+                out.push_byte('{')
+                let inner = w.from
+                let n: u64 = 0
+                while next_wire(b, mut inner, w.to)? is .Some(pair) {
+                    if n > 0 { out.push_byte(',') }
+                    n += 1
+                    let k = pair.from
+                    let value: Option<Wire> = .None
+                    let key = ""
+                    while next_wire(b, mut k, pair.to)? is .Some(x) { if x.no == 1 { key = std.text.from_utf8_lossy(b[x.from..x.to]) } else if x.no == 2 { value = .Some(x) } }
+                    std.json.push_str(mut out, key)
+                    out.push_byte(':')
+                    if value is .Some(x) { wire_json(b, x.from, x.to, mut out)? } else { out.push_str("null") }
+                }
+                out.push_byte('}')
+            }
+            _ => std.json.push_str(mut out, std.enc.base64_str(b[w.from..w.to], .Standard))
+        }
+    }
+    if !any { out.push_str("null") }
+}
+
+/// `ExportLogsServiceRequest`
+priv fn read_otlp(mut t: Table, mut line: Draft, b: [u8]) fails { Refused } {
+    let at: u64 = 0
+    while next_wire(b, mut at, b.len())? is .Some(r) {
+        if r.no != 1 { continue }
+        // The attributes of the resource go with every line in it.
+        let about: Vec<Wire> = []
+        let i = r.from
+        while next_wire(b, mut i, r.to)? is .Some(w) {
+            if w.no != 1 { continue }
+            let k = w.from
+            while next_wire(b, mut k, w.to)? is .Some(x) { if x.no == 1 { about.push(x) } }
+        }
+        i = r.from
+        while next_wire(b, mut i, r.to)? is .Some(s) {
+            if s.no != 2 { continue }
+            let scope = ""
+            let k = s.from
+            while next_wire(b, mut k, s.to)? is .Some(x) {
+                if x.no == 1 {
+                    let q = x.from
+                    while next_wire(b, mut q, x.to)? is .Some(y) { if y.no == 1 { scope = std.text.from_utf8_lossy(b[y.from..y.to]) } }
+                }
+            }
+            k = s.from
+            while next_wire(b, mut k, s.to)? is .Some(x) { if x.no == 2 { otlp_record(mut t, mut line, b, x, about, scope)? } }
+        }
+    }
+}
+
+priv fn otlp_record(mut t: Table, mut line: Draft, b: [u8], r: Wire, about: Vec<Wire>, scope: str) fails { Refused } {
+    begin(mut t, mut line)?
+    let level = ""
+    let said = ""
+    let seen: u64 = 0
+    let scratch: Vec<u8> = []
+    let at = r.from
+    while next_wire(b, mut at, r.to)? is .Some(w) {
+        match w.no {
+            1 => if w.x > 0 {
+                line.sender_time(mut t, w.x.to_i64())
+                seen = w.x
+            }
+            2 => level = otlp_level(w.x)
+            3 => said = std.text.from_utf8_lossy(b[w.from..w.to])
+            5 => {
+                let k = w.from
+                while next_wire(b, mut k, w.to)? is .Some(x) {
+                    if x.no == 1 { line.message(mut t, clean_text(b[x.from..x.to], mut scratch)) } else if x.no == 6 {
+                        let q = x.from
+                        while next_wire(b, mut q, x.to)? is .Some(pair) { if pair.no == 1 { wire_pair(mut t, mut line, "", b, pair.from, pair.to, false)? } }
+                    } else {
+                        let out = std.bytes.Bytes.new()
+                        wire_json(b, w.from, w.to, mut out)?
+                        line.message(mut t, out)
+                    }
+                }
+            }
+            6 => wire_pair(mut t, mut line, "", b, w.from, w.to, false)?
+            9 => if w.to > w.from { line.trace_id(mut t, std.enc.hex_str(b[w.from..w.to])) }
+            10 => if w.to > w.from { line.span_id(mut t, std.enc.hex_str(b[w.from..w.to])) }
+            11 => if seen == 0 && w.x > 0 { line.sender_time(mut t, w.x.to_i64()) }
+            12 => if w.to > w.from { line.field(mut t, "event.name", TAG_STR, clean_text(b[w.from..w.to], mut scratch)) }
+            _ => {}
+        }
+    }
+    if level.len() > 0 { line.sure_status(level) } else if said.len() > 0 { line.sure_status(status_of(said)) }
+    for w in about { wire_pair(mut t, mut line, "", b, w.from, w.to, true)? }
+    if scope.len() > 0 { line.field(mut t, "otel.scope.name", TAG_STR, scope) }
+    line.finish(mut t)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Elasticsearch
+
+/// One line of a `_bulk` request says what to do, and the next one has the document.
+pub struct BulkItem {
+    pub op: str
+    pub index: str
+    pub id: str
+    pub from: u64
+    pub to: u64
+    /// Why it isn't taken, if it isn't.
+    pub why: str = ""
+}
+
+/// The next item. A request that isn't `_bulk` at all fails.
+pub fn next_bulk(b: [u8], mut at: u64) -> Option<BulkItem> fails { Refused } {
+    let from = at
+    let end = at
+    loop {
+        if at >= b.len() { return .None }
+        from = at
+        end = std.bytes.next_line(b, mut at)
+        if std.bytes.trim_ascii(b[from..end]).len() > 0 { break }
+    }
+    let item = BulkItem { op: "", index: "", id: "", from: 0, to: 0 }
+    let read: Option<()> = try {
+        let c = std.json.Cursor.new(b[from..end])
+        if c.next_field()? is .Some(f) {
+            item.op = std.json.key_str(f.key_raw)?
+            if f.value.opt_field("_index")? is .Some(x) && x.kind()? is .Str { item.index = x.as_str()? }
+            if f.value.opt_field("_id")? is .Some(x) && x.kind()? is .Str { item.id = x.as_str()? }
+        }
+    }
+    if read is .None || item.op == "" { fail wrong("Malformed action/metadata line, expected {\"create\":{}} or {\"index\":{}}") }
+    if item.op == "delete" {
+        item.why = "Bloodsaw doesn't delete single lines"
+        return .Some(item)
+    }
+    if at >= b.len() { fail wrong("The last document is missing") }
+    item.from = at
+    item.to = std.bytes.next_line(b, mut at)
+    if item.op != "create" && item.op != "index" { item.why = "Bloodsaw doesn't change lines, so it takes create and index, and not ${item.op}" } else if !is_json_object(b[item.from..item.to]) { item.why = "The document isn't a JSON object" }
+    .Some(item)
+}
+
+priv fn is_json_object(b: [u8]) -> bool {
+    let s = std.bytes.trim_ascii(b)
+    s.len() > 1 && s[0] == '{' && is_json(s)
+}
+
+priv fn read_bulk(mut t: Table, mut line: Draft, b: [u8]) fails { std.json.Bad, Refused } {
+    let at: u64 = 0
+    while next_bulk(b, mut at)? is .Some(item) {
+        if item.why.len() > 0 { continue }
+        begin(mut t, mut line)?
+        let p = std.json.Pull.new(b[item.from..item.to])
+        line.object(mut t, mut p, 0)?
+        line.finish(mut t)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Loki
+
+/// Labels are tags here. A few have a place of their own.
+priv fn loki_label(mut t: Table, mut line: Draft, key: str, value: str) {
+    match key {
+        "service" | "service_name" => line.fixed(mut t, COL_SERVICE, value)
+        "host" | "hostname" | "node_name" => line.fixed(mut t, COL_HOST, value)
+        "level" | "detected_level" | "severity" => if value != "unknown" { line.sender_status(value) }
+        _ => line.tag(mut t, key, value)
+    }
+}
+
+priv fn read_loki_json(mut t: Table, mut line: Draft, b: [u8]) fails { std.json.Bad, Refused } {
+    let all = std.json.Pull.new(b)
+    all.skip_value()?
+    let root = std.json.Cursor.new(b)
+    let .Some(streams) = root.opt_field("streams")? else { fail wrong("There is no list of streams") }
+    while streams.next_elem()? is .Some(s) {
+        let labels: Vec<(str, str)> = []
+        if s.opt_field("stream")? is .Some(x) {
+            let c = x
+            while c.next_field()? is .Some(f) { labels.push((std.json.key_str(f.key_raw)?, f.value.as_str()?)) }
+        }
+        let .Some(values) = s.opt_field("values")? else { continue }
+        while values.next_elem()? is .Some(entry) {
+            begin(mut t, mut line)?
+            let e = entry
+            let .Some(when) = e.next_elem()? else { fail wrong("A value needs a time and a line") }
+            let .Some(text) = e.next_elem()? else { fail wrong("A value needs a time and a line") }
+            if time_of_digits(when.as_str()?) is .Some(ts) { line.sender_time(mut t, ts) }
+            line.message(mut t, text.as_str()?)
+            for (k, v) in labels { loki_label(mut t, mut line, k, v) }
+            if e.next_elem()? is .Some(meta) && meta.kind()? is .Object {
+                let c = meta
+                while c.next_field()? is .Some(f) { loki_meta(mut t, mut line, std.json.key_str(f.key_raw)?, f.value.as_str()?) }
+            }
+            line.finish(mut t)
+        }
+    }
+}
+
+/// What Loki calls structured metadata are fields of one line.
+priv fn loki_meta(mut t: Table, mut line: Draft, key: str, value: str) {
+    if key == "trace_id" || key == "traceID" { line.trace_id(mut t, value) } else if key == "span_id" { line.span_id(mut t, value) } else if key == "level" || key == "detected_level" { if value != "unknown" { line.sender_status(value) } } else { line.field(mut t, key, TAG_STR, value) }
+}
+
+/// `{app="web", env="prod"}`
+priv fn read_labels(s: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < s.len() {
+        while at < s.len() && !((s[at] | 32) >= 'a' && (s[at] | 32) <= 'z' || s[at] == '_') { at += 1 }
+        let eq = std.bytes.find_byte(s, at, s.len(), '=')
+        if eq + 1 >= s.len() || s[eq + 1] != '"' { break }
+        let end = quote_end(s, eq + 2)
+        // The text is written as Go writes it, which is nearly as JSON does.
+        let quoted: Vec<u8> = s[eq + 1..std.num.min(end + 1, s.len())].to_vec()
+        let value: Option<str> = try std.json.Cursor.new(quoted).as_str()
+        out.push((std.text.from_utf8_lossy(std.bytes.trim_ascii(s[at..eq])), value ?? std.text.from_utf8_lossy(s[eq + 2..end])))
+        at = end + 1
+    }
+    out
+}
+
+/// `PushRequest`
+priv fn read_loki(mut t: Table, mut line: Draft, b: [u8]) fails { Refused } {
+    let scratch: Vec<u8> = []
+    let at: u64 = 0
+    while next_wire(b, mut at, b.len())? is .Some(s) {
+        if s.no != 1 { continue }
+        let labels: Vec<(str, str)> = []
+        let i = s.from
+        while next_wire(b, mut i, s.to)? is .Some(w) { if w.no == 1 { labels = read_labels(clean_text(b[w.from..w.to], mut scratch)) } }
+        i = s.from
+        while next_wire(b, mut i, s.to)? is .Some(entry) {
+            if entry.no != 2 { continue }
+            begin(mut t, mut line)?
+            let k = entry.from
+            while next_wire(b, mut k, entry.to)? is .Some(w) {
+                if w.no == 1 {
+                    let sec: i64 = 0
+                    let nano: i64 = 0
+                    let q = w.from
+                    while next_wire(b, mut q, w.to)? is .Some(x) { if x.no == 1 { sec = x.x.to_i64() } else if x.no == 2 { nano = x.x.to_i64() } }
+                    if sec > 0 && sec < 9_000_000_000 { line.sender_time(mut t, sec * SECOND + nano) }
+                } else if w.no == 2 { line.message(mut t, clean_text(b[w.from..w.to], mut scratch)) } else if w.no == 3 {
+                    let key = ""
+                    let value = ""
+                    let q = w.from
+                    while next_wire(b, mut q, w.to)? is .Some(x) { if x.no == 1 { key = std.text.from_utf8_lossy(b[x.from..x.to]) } else if x.no == 2 { value = std.text.from_utf8_lossy(b[x.from..x.to]) } }
+                    loki_meta(mut t, mut line, key, value)
+                }
+            }
+            for (k, v) in labels { loki_label(mut t, mut line, k, v) }
+            line.finish(mut t)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Splunk
+
+/// Events after each other, with nothing between them. `event` is a text or an object, and `fields` says more.
+priv fn read_splunk(mut t: Table, mut line: Draft, b: [u8], extra: str) fails { std.json.Bad, Refused } {
+    let p = std.json.Pull.new(b)
+    let key = std.bytes.Bytes.new()
+    let text = std.bytes.Bytes.new()
+    while p.next_doc()? is .Some(kind) {
+        if !(kind is .Object) { fail wrong("An event is an object, such as {\"event\":\"…\"}") }
+        begin(mut t, mut line)?
+        let has = false
+        p.enter_object()?
+        while p.next_field_key_bytes(mut key)? is .Some(name) {
+            let kind = p.peek_kind()?
+            let known: u64 = match std.bytes.to_str(name) ?? "" { "time" => 1, "host" => 2, "source" => 3, "sourcetype" => 4, "index" => 5, "event" => 6, "fields" => 7, _ => 0 }
+            if kind is .Null {
+                p.read_null()?
+                continue
+            }
+            if known == 1 {
+                let raw = p.read_raw()?
+                let v = std.bytes.trim_ascii(raw)
+                if v.len() > 2 && v[0] == '"' { v = v[1..v.len() - 1] }
+                if time_of_digits(v) is .Some(ts) { line.sender_time(mut t, ts) }
+            } else if known == 6 {
+                has = true
+                if kind is .Str { line.message(mut t, p.read_str_bytes(mut text)?) } else if kind is .Object { line.object(mut t, mut p, 0)? } else { line.message(mut t, p.read_raw()?) }
+            } else if known == 7 && kind is .Object { line.object(mut t, mut p, 0)? } else if known >= 2 && known <= 5 && kind is .Str {
+                let v = p.read_str_bytes(mut text)?
+                match known {
+                    2 => line.fixed(mut t, COL_HOST, v)
+                    3 => line.field(mut t, "splunk.source", TAG_STR, v)
+                    4 => line.fixed(mut t, COL_SOURCE, v)
+                    _ => line.field(mut t, "splunk.index", TAG_STR, v)
+                }
+            } else { p.skip_value()? }
+        }
+        if !has { fail Refused { status: 400, why: "Event field is required" } }
+        line.fixed(mut t, COL_SOURCE, param(extra, "sourcetype"))
+        line.fixed(mut t, COL_HOST, param(extra, "host"))
+        line.finish(mut t)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Syslog
+
+const FACILITIES: [str; 24] = ["kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp", "ntp", "audit", "alert", "clock", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"]
+
+priv fn read_syslog(mut t: Table, mut line: Draft, b: [u8]) fails { Refused } {
+    let at: u64 = 0
+    while at < b.len() {
+        let len = read_len(b, mut at)
+        let end = std.num.min(at + len, b.len())
+        begin(mut t, mut line)?
+        syslog_line(mut t, mut line, std.bytes.trim_ascii_end(b[at..end]))
+        line.finish(mut t)
+        at = end
+    }
+}
+
+/// A word up to the next space, and `None` for a dash.
+priv fn syslog_word(s: [u8], mut at: u64) -> [u8] from { s } {
+    let from = std.num.min(at, s.len())
+    let end = std.bytes.find_byte(s, from, s.len(), ' ')
+    at = std.num.min(end + 1, s.len())
+    if end == from + 1 && s[from] == '-' { s[from..from] } else { s[from..end] }
+}
+
+/// `<34>1 2003-10-11T22:14:15.003Z host app 12 ID47 [x@1 a="b"] text` (RFC 5424), or `<34>Oct 11 22:14:15 host app[12]: text`
+/// (RFC 3164) and what programs make of that.
+priv fn syslog_line(mut t: Table, mut line: Draft, s: [u8]) {
+    let at: u64 = 0
+    if s.len() > 2 && s[0] == '<' {
+        let close = std.bytes.find_byte(s, 0, std.num.min(s.len(), 6), '>')
+        let pri: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(s[1..std.num.max(close, 1)]))
+        if pri is .Some(p) && p < 192 {
+            line.sender_status("${p % 8}")
+            line.field(mut t, "syslog.facility", TAG_STR, FACILITIES[p / 8])
+            at = close + 1
+        }
+    }
+    if at + 2 < s.len() && s[at] == '1' && s[at + 1] == ' ' {
+        at += 2
+        let when = syslog_word(s, mut at)
+        if parse_time(when, line.now) is .Some(ts) { line.sender_time(mut t, ts) }
+        line.fixed(mut t, COL_HOST, syslog_word(s, mut at))
+        line.fixed(mut t, COL_SERVICE, syslog_word(s, mut at))
+        let pid = syslog_word(s, mut at)
+        if pid.len() > 0 { line.field(mut t, "syslog.procid", TAG_STR, pid) }
+        let id = syslog_word(s, mut at)
+        if id.len() > 0 { line.field(mut t, "syslog.msgid", TAG_STR, id) }
+        if at < s.len() && s[at] == '-' { at = std.num.min(at + 2, s.len()) } else { while at < s.len() && s[at] == '[' { at = syslog_data(mut t, mut line, s, at) } }
+        if at < s.len() && s[at] == ' ' { at += 1 }
+        if at + 3 <= s.len() && s[at] == 0xef && s[at + 1] == 0xbb && s[at + 2] == 0xbf { at += 3 }
+        line.message(mut t, s[at..])
+        return
+    }
+    if at < s.len() && time_at(s, at, line.now) is .Some(f) {
+        line.sender_time(mut t, f.ts)
+        at = f.end
+        if at < s.len() && s[at] == ' ' { at += 1 }
+        // A host, unless the name of the program comes at once.
+        let word_end = std.bytes.find_byte(s, at, s.len(), ' ')
+        if word_end < s.len() && word_end > at && s[word_end - 1] != ':' {
+            line.fixed(mut t, COL_HOST, s[at..word_end])
+            at = word_end + 1
+        }
+    }
+    let end = at
+    while end < s.len() && end - at < 64 && s[end] != ':' && s[end] != ' ' && s[end] != '[' { end += 1 }
+    if end > at && end < s.len() && s[end] != ' ' {
+        let close = if s[end] == '[' { std.bytes.find_byte(s, end, s.len(), ']') } else { end }
+        if s[end] == ':' || close + 1 < s.len() && s[close + 1] == ':' {
+            line.fixed(mut t, COL_SERVICE, s[at..end])
+            if close > end + 1 { line.field(mut t, "syslog.procid", TAG_STR, s[end + 1..close]) }
+            at = if s[end] == ':' { end + 1 } else { close + 2 }
+            if at < s.len() && s[at] == ' ' { at += 1 }
+        }
+    }
+    line.message(mut t, s[at..])
+}
+
+/// `[id a="b" c="d"]`. Returns where the text goes on.
+priv fn syslog_data(mut t: Table, mut line: Draft, s: [u8], from: u64) -> u64 {
+    let at = from + 1
+    while at < s.len() && s[at] != ' ' && s[at] != ']' { at += 1 }
+    let id = s[from + 1..at]
+    while at < s.len() && s[at] == ' ' {
+        at += 1
+        let eq = at
+        while eq < s.len() && s[eq] != '=' && s[eq] != ']' { eq += 1 }
+        if eq + 1 >= s.len() || s[eq] != '=' || s[eq + 1] != '"' { return eq }
+        let end = quote_end(s, eq + 2)
+        let name = id.to_vec()
+        name.push('.')
+        name.push_bytes(s[at..eq])
+        let value: Vec<u8> = []
+        let i = eq + 2
+        while i < end {
+            if s[i] == '\\' && i + 1 < end { i += 1 }
+            value.push(s[i])
+            i += 1
+        }
+        line.field(mut t, name, TAG_STR, value)
+        at = std.num.min(end + 1, s.len())
+    }
+    std.num.min(at + 1, s.len())
+}
+
+// ---------------------------------------------------------------------------------------------------------
+
+priv fn lines_from(kind: u8, body: [u8], extra: str) -> Vec<str> {
+    let t = Table.new()
+    let r = try read_delivery(mut t, body, Delivery { kind, now: 1_798_711_872_000_000_000, extra: extra.clone() })
+    if r is .Err(e) { return ["${e.status}: ${e.why}"] }
+    [line_text(t, i) for i in 0..t.rows()]
+}
+
+test "what the Datadog Agent sends" {
+    let body = "[{\"message\":\"GET / 200\",\"status\":\"info\",\"timestamp\":1798711000123,\"hostname\":\"h1\",\"service\":\"web\",\"ddsource\":\"nginx\",\"ddtags\":\"env:prod,filename:a.log\"},{\"message\":\"{\\\"level\\\":\\\"error\\\",\\\"msg\\\":\\\"x\\\",\\\"service\\\":\\\"inner\\\"}\",\"status\":\"info\",\"service\":\"web\"}]"
+    assert lines_from(KIND_DATADOG, body, "") == ["env=prod filename=a.log host=h1 message=GET / 200 service=web source=nginx status=info", "@level=error message=x service=inner status=error"]
+    assert lines_from(KIND_DATADOG, "{}", "") == [] && lines_from(KIND_DATADOG, "[]", "") == [] && lines_from(KIND_DATADOG, "", "") == []
+    assert lines_from(KIND_DATADOG, "{\"message\":\"a\",\"x\":{\"y\":1}}\n{\"message\":\"b\"}", "ddsource=curl&service=s&ddtags=env%3Adev") == ["@x.y=1# env=dev message=a service=s source=curl status=info", "env=dev message=b service=s source=curl status=info"]
+    assert lines_from(KIND_DATADOG, "plain ERROR text\nand more", "service=s") == ["message=plain ERROR text service=s status=error", "message=and more service=s status=info"]
+    assert lines_from(KIND_DATADOG, "[1]", "")[0].starts_with("400") && lines_from(KIND_DATADOG, "{\"a\":", "")[0].starts_with("400")
+}
+
+test "OpenTelemetry's JSON" {
+    let body = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}},{\"key\":\"deployment.environment\",\"value\":{\"stringValue\":\"prod\"}},{\"key\":\"process.pid\",\"value\":{\"intValue\":\"42\"}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"lib\"},\"logRecords\":[{\"timeUnixNano\":\"1798711000000000001\",\"severityNumber\":17,\"severityText\":\"Error\",\"body\":{\"stringValue\":\"boom\"},\"attributes\":[{\"key\":\"a\",\"value\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"x\"},{\"intValue\":\"1\"}]}}},{\"key\":\"o\",\"value\":{\"kvlistValue\":{\"values\":[{\"key\":\"p\",\"value\":{\"boolValue\":true}}]}}}],\"traceId\":\"5b8e\",\"spanId\":\"ee\"}]}]}]}"
+    assert lines_from(KIND_OTLP_JSON, body, "") == ["@a=[\"x\",1] @o.p=true @otel.scope.name=lib @process.pid=42# env=prod message=boom service=api span_id=ee status=error trace_id=5b8e"]
+    assert lines_from(KIND_OTLP_JSON, "{\"resourceSpans\":[]}", "")[0] == "400: Bloodsaw takes logs, and no traces or metrics" && lines_from(KIND_OTLP_JSON, "{}", "") == []
+}
+
+priv fn wire(no: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_len(mut out, no << 3 | 2)
+    push_len(mut out, body.len())
+    out.push_bytes(body)
+    out
+}
+
+priv fn join_bytes(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+test "OpenTelemetry's Protobuf, and Loki's" {
+    let when: Vec<u8> = [9]
+    when.push_u64_le(1_798_711_000_000_000_001)
+    let number: Vec<u8> = [16, 13]
+    let pair = join_bytes([wire(1, "n"), wire(2, [24, 5])])
+    let rec = join_bytes([when, number, wire(5, wire(1, "hello")), wire(6, pair), wire(9, [0xab, 0xcd])])
+    let service = join_bytes([wire(1, "service.name"), wire(2, wire(1, "api"))])
+    let body = wire(1, join_bytes([wire(1, wire(1, service)), wire(2, join_bytes([wire(1, wire(1, "lib")), wire(2, rec)]))]))
+    assert lines_from(KIND_OTLP, body, "") == ["@n=5# @otel.scope.name=lib message=hello service=api status=warn trace_id=abcd"]
+    assert lines_from(KIND_OTLP, body[..body.len() - 3], "")[0].starts_with("400")
+
+    let entry = join_bytes([wire(1, [8, 0xc0, 0xd1, 0xd8, 0xd9, 6, 16, 5]), wire(2, "a line"), wire(3, join_bytes([wire(1, "k"), wire(2, "v")]))])
+    let push = wire(1, join_bytes([wire(1, "{app=\"web\", service_name=\"s\", q=\"a\\\"b\"}"), wire(2, entry)]))
+    assert lines_from(KIND_LOKI, push, "") == ["@k=v app=web message=a line q=a\"b service=s status=info"]
+    assert lines_from(KIND_LOKI_JSON, "{\"streams\":[{\"stream\":{\"app\":\"web\",\"level\":\"warn\"},\"values\":[[\"1798711000000000001\",\"one\"],[\"1798711000000000002\",\"two\",{\"trace_id\":\"t\"}]]}]}", "") == ["app=web message=one status=warn", "app=web message=two status=warn trace_id=t"]
+}
+
+test "Elasticsearch, Splunk and syslog" {
+    let bulk = "{\"create\":{\"_index\":\"logs\"}}\n{\"@timestamp\":\"2026-12-31T09:00:00Z\",\"message\":\"hi\",\"log\":{\"level\":\"warn\"},\"host\":{\"name\":\"h\"}}\n{\"delete\":{\"_id\":\"1\"}}\n{\"index\":{}}\n{\"message\":\"two\"}\n"
+    assert lines_from(KIND_BULK, bulk, "") == ["@log.level=warn host=h message=hi status=warn", "message=two status=info"]
+    assert lines_from(KIND_BULK, "{\"message\":\n", "")[0].starts_with("400")
+    assert lines_from(KIND_SPLUNK, "{\"time\":1798711000.5,\"host\":\"h\",\"sourcetype\":\"st\",\"event\":\"text\",\"fields\":{\"a\":\"b\"}}{\"event\":{\"message\":\"m\",\"n\":1}}", "") == ["@a=b host=h message=text source=st status=info", "@n=1# message=m status=info"]
+    assert lines_from(KIND_SPLUNK, "{\"time\":1}", "")[0] == "400: Event field is required"
+
+    let body: Vec<u8> = []
+    for m in ["<34>1 2003-10-11T22:14:15.003Z host su 12 ID47 [x@1 a=\"b\\\"c\" d=\"e\"] 'su root' failed", "<34>Oct 11 22:14:15 mymachine su: 'su root' failed", "<30>Dec 31 10:00:00 docker[9]: hello", "<14>just text", "no head"] {
+        push_len(mut body, m.len())
+        body.push_str(m)
+    }
+    assert lines_from(KIND_SYSLOG, body, "") == [
+        "@syslog.facility=auth @syslog.msgid=ID47 @syslog.procid=12 @x@1.a=b\"c @x@1.d=e host=host message='su root' failed service=su status=critical",
+        "@syslog.facility=auth host=mymachine message='su root' failed service=su status=critical",
+        "@syslog.facility=daemon @syslog.procid=9 message=hello service=docker status=info", "@syslog.facility=user message=just text status=info", "message=no head status=info"
+    ]
+}

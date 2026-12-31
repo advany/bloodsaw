@@ -1,0 +1,605 @@
+/// Questions over HTTP. `/api/v2/logs/…` are the addresses of Datadog's own API for logs, with the same questions and the same
+/// answers, so a script only needs another address and key. `/api/view` is what our own page asks.
+///
+/// https://docs.datadoghq.com/api/latest/logs/
+namespace bloodsaw
+
+/// A request that can't be answered, and why.
+pub struct Bad { pub why: str }
+
+const MS: i64 = 1_000_000
+
+pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let p = if ask.path.ends_with("/") { ask.path[..ask.path.len() - 1].clone() } else { ask.path.clone() }
+    try {
+        let text = match p {
+            "/api/v1/validate" => "{\"valid\":true}"
+            "/api/v2/logs/events/search" if ask.post => search_events(body_of(req), ask, t0)?
+            "/api/v2/logs/events" if !ask.post => search_events(events_from_address(ask), ask, t0)?
+            "/api/v2/logs/analytics/aggregate" if ask.post => aggregate(body_of(req), ask, t0)?
+            "/api/view" if ask.post => view(body_of(req), ask, t0)?
+            "/api/fields" => fields_json(ask)?
+            "/api/line" => one_line(ask.get("id"))?
+            "/api/status" => status_json(ask)
+            "/api/alerts" => alerts_api(req, ask)?
+            "/api/settings" if ask.post => change_settings(body_of(req))?
+            _ => fail NotThere {}
+        }
+        http.Response.text(200, text).with_content_type("application/json").with_added_header("Cache-Control", "no-store")
+    } catch {
+        SearchError { why } => errors(400, why)
+        Bad { why } => errors(400, why)
+        NoAnswer { why } => errors(422, why)
+        std.json.Bad { .. } => errors(400, "The body isn't JSON, or a field has the wrong kind of value")
+        std.sys.IoError { path, kind } => errors(500, "$path: ${std.text.show(kind)}")
+        NotThere {} => errors(404, "There is no ${if ask.post { "POST" } else { "GET" }} $p here. Bloodsaw has the parts of Datadog's API for searching and counting logs")
+    }
+}
+
+priv struct NotThere {}
+
+priv fn body_of(req: http.Request) -> Vec<u8> {
+    let b = std.bytes.trim_ascii(req.body_bytes())
+    if b.len() == 0 { std.bytes.of_str("{}") } else { b.to_vec() }
+}
+
+/// Only known names may be there. A spelling mistake shouldn't change a question without a word.
+priv fn only(c: std.json.Cursor, known: [str], where_: str) fails { std.json.Bad, Bad } {
+    let f = c
+    while f.next_field()? is .Some(x) {
+        let name = std.json.key_str(x.key_raw)?
+        let there = false
+        for k in known { if k == name { there = true } }
+        if !there { fail Bad { why: "Bloodsaw doesn't know $name in $where_" } }
+    }
+}
+
+priv fn text_or(c: std.json.Cursor, key: str, other: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return other.clone() }
+    match v.kind()? {
+        .Str => v.as_str()?
+        .Null => other.clone()
+        .Number => std.text.from_utf8_lossy(std.bytes.trim_ascii(v.raw()?))
+        // This says what is wrong.
+        _ => v.as_str()?
+    }
+}
+
+priv fn number_or(c: std.json.Cursor, key: str, other: u64) -> u64 fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return other }
+    if v.kind()? is .Null { other } else { v.as_u64()? }
+}
+
+/// `now-15m`, `now`, a time in ISO 8601, or milliseconds since 1970.
+pub fn moment(s: str, now: i64) -> i64 fails { Bad } {
+    let t = s.trim().clone()
+    let bad = Bad { why: "\"$s\" isn't a time. Write now-15m, 2026-12-31T10:00:00Z, or milliseconds since 1970" }
+    if t.starts_with("now") {
+        let rest: [u8] = t[3..]
+        if rest.len() == 0 { return now }
+        if rest.len() < 3 || rest[0] != '-' && rest[0] != '+' { fail bad }
+        let n: Option<i64> = try std.num.parse_i64(std.text.from_utf8_lossy(rest[1..rest.len() - 1]))
+        let unit = span_unit(rest[rest.len() - 1]) ?? fail bad
+        let ns = std.num.clamp(n ?? fail bad, 0, 100_000_000) * std.num.min(unit, 31 * DAY_NS)
+        return if rest[0] == '-' { now - std.num.min(ns, now) } else { now + ns % (1000 * DAY_NS) }
+    }
+    let digits: i64 = std.num.parse_i64(t) ?? 0
+    if digits > 0 { return time_of_digits(t) ?? digits * MS }
+    parse_time(t, now) ?? fail bad
+}
+
+priv fn span_unit(c: u8) -> Option<i64> {
+    match c { 's' => .Some(SECOND), 'm' => .Some(60 * SECOND), 'h' => .Some(3600 * SECOND), 'd' => .Some(DAY_NS), 'w' => .Some(7 * DAY_NS), _ => .None }
+}
+
+/// `5m`, `1h` or a number of milliseconds.
+priv fn span(s: str) -> i64 fails { Bad } {
+    let b: [u8] = s
+    let bad = Bad { why: "\"$s\" isn't a length of time, such as 5m or 1h" }
+    if b.len() == 0 { fail bad }
+    let unit = span_unit(b[b.len() - 1])
+    let n: Option<i64> = try std.num.parse_i64(if unit is .None { s.clone() } else { s[..s.len() - 1].clone() })
+    let x = n ?? fail bad
+    if x <= 0 || x > 100_000_000_000 { fail bad }
+    x * (if unit is .Some(u) { if x > 100_000 { fail bad } else { u } } else { MS })
+}
+
+/// The search and the time of a question, as Datadog writes them.
+priv fn read_filter(c: std.json.Cursor, now: i64) -> Question fails { std.json.Bad, Bad, SearchError } {
+    let q = Question { from: now - 15 * 60 * SECOND, to: now }
+    let .Some(f) = c.opt_field("filter")? else { return q }
+    only(f, ["query", "from", "to", "indexes", "storage_tier"], "filter")?
+    q.filter = parse_search(text_or(f, "query", "")?)?
+    q.from = moment(text_or(f, "from", "now-15m")?, now)?
+    q.to = moment(text_or(f, "to", "now")?, now)?
+    if q.to < q.from { fail Bad { why: "The time ends before it begins" } }
+    // A line of this very moment counts too.
+    q.to += 1
+    q
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Datadog's API
+
+/// The same question from an address: `?filter[query]=…&page[limit]=…`.
+priv fn events_from_address(ask: Ask) -> Vec<u8> {
+    let out = "{\"filter\":{\"query\":${std.json.encode(ask.get("filter[query]"))}"
+    for key in ["from", "to"] { if ask.get("filter[$key]").len() > 0 { out.push(",\"$key\":${std.json.encode(ask.get("filter[$key]"))}") } }
+    out.push("}")
+    if ask.get("sort").len() > 0 { out.push(",\"sort\":${std.json.encode(ask.get("sort"))}") }
+    out.push(",\"page\":{\"limit\":${std.num.parse_u64(ask.get("page[limit]")) ?? 10}")
+    if ask.get("page[cursor]").len() > 0 { out.push(",\"cursor\":${std.json.encode(ask.get("page[cursor]"))}") }
+    out.push("}}")
+    std.bytes.of_str(out)
+}
+
+priv fn ms_since(t0: u64) -> str {
+    let us = (std.perf.now_ns() - t0) / 1000
+    "${us / 1000}.${us % 1000 / 100}"
+}
+
+/// `POST /api/v2/logs/events/search`
+priv fn search_events(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad, Bad, SearchError, NoAnswer } {
+    let c = std.json.Cursor.new(body)
+    only(c, ["filter", "sort", "page", "options"], "a search")?
+    let q = read_filter(c, ask.now)?
+    let sort = text_or(c, "sort", "-timestamp")?
+    if sort != "timestamp" && sort != "-timestamp" { fail Bad { why: "Lines can be sorted by timestamp or -timestamp, and not by $sort" } }
+    q.newest = sort == "-timestamp"
+    q.lines = 10
+    if c.opt_field("page")? is .Some(p) {
+        only(p, ["limit", "cursor"], "page")?
+        q.lines = number_or(p, "limit", 10)?
+        if q.lines == 0 || q.lines > 1000 { fail Bad { why: "A page has 1 to 1000 lines" } }
+        let cursor = text_or(p, "cursor", "")?
+        if cursor.len() > 0 { q.after = .Some(LineId.parse(cursor) ?? fail Bad { why: "This cursor isn't one of Bloodsaw's" }) }
+    }
+    q.total = false
+    let a = answer(q)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"data\":[")
+    for i in 0..a.lines.len() {
+        if i > 0 { out.push_byte(',') }
+        push_event(mut out, a.lines[i])
+    }
+    out.push_str("],\"meta\":{\"elapsed\":${(std.perf.now_ns() - t0) / 1_000_000},\"status\":\"done\"")
+    if a.lines.len() == q.lines { out.push_str(",\"page\":{\"after\":${std.json.encode(a.lines[a.lines.len() - 1].id.show())}}") }
+    out.push_str("}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// A line as Datadog's API gives it: the fields that every line has, the tags in a list, and the attributes as an object.
+priv fn push_event(mut out: std.bytes.Bytes, l: Line) {
+    out.push_str("{\"id\":${std.json.encode(l.id.show())},\"type\":\"log\",\"attributes\":{\"timestamp\":\"${show_time(l.id.ts)}\"")
+    let tags: Vec<str> = []
+    let deep: Vec<(str, u8, str)> = []
+    for (key, tag, text) in l.fields {
+        if key.starts_with("@") { deep.push((key[1..].clone(), tag, text.clone())) } else if key == "message" || key == "status" || key == "service" || key == "host" { out.push_str(",\"$key\":${std.json.encode(text)}") } else if key == "trace_id" || key == "span_id" { deep.push((key.clone(), TAG_STR, text.clone())) } else if key == "tags" {
+            for (_, v) in values_in("${if tag == TAG_JSON { "j" } else { "s" }}$text") { tags.push(v.clone()) }
+        } else { for (_, v) in values_in("${if tag == TAG_JSON { "j" } else { "s" }}$text") { tags.push("$key:$v") } }
+    }
+    out.push_str(",\"tags\":${std.json.encode(tags)},\"attributes\":")
+    push_nested(mut out, deep)
+    out.push_str("}}")
+}
+
+/// A value as JSON.
+pub fn push_value(mut out: std.bytes.Bytes, tag: u8, text: str) { if tag == TAG_STR { std.json.push_str(mut out, text) } else { out.push_str(text) } }
+
+/// `http.status_code` and `http.method` become one object `http` again.
+priv fn push_nested(mut out: std.bytes.Bytes, fields: Vec<(str, u8, str)>) {
+    out.push_byte('{')
+    let done: Vec<str> = []
+    let any = false
+    for (key, tag, text) in fields {
+        let cut: Option<u64> = try key.find(".")
+        let name = if cut is .Some(i) { key[..i].clone() } else { key.clone() }
+        // A name that has a value of its own as well as fields keeps its fields under their full names.
+        let both = cut is .Some(_) && fields.any({ f => f.0 == name })
+        if both || cut is .None || name.len() == 0 {
+            if any { out.push_byte(',') }
+            any = true
+            std.json.push_str(mut out, key)
+            out.push_byte(':')
+            push_value(mut out, tag, text)
+            continue
+        }
+        if done.contains(name) { continue }
+        done.push(name.clone())
+        let inner: Vec<(str, u8, str)> = []
+        for (k, t, x) in fields { if k.starts_with("$name.") { inner.push((k[name.len() + 1..].clone(), t, x.clone())) } }
+        if any { out.push_byte(',') }
+        any = true
+        std.json.push_str(mut out, name)
+        out.push_byte(':')
+        push_nested(mut out, inner)
+    }
+    out.push_byte('}')
+}
+
+/// What Datadog calls a calculation, as a measure. `None` is a plain count.
+priv fn read_measure(kind: str, metric: str) -> Option<Measure> fails { Bad } {
+    if kind == "count" { return .None }
+    let (k, share): (Kind, f64) = match kind {
+        "sum" => (Kind.Sum, 0.0)
+        "avg" => (Kind.Avg, 0.0)
+        "min" => (Kind.Min, 0.0)
+        "max" => (Kind.Max, 0.0)
+        "cardinality" => (Kind.Different, 0.0)
+        "median" => (Kind.Percentile, 0.5)
+        "pc75" => (Kind.Percentile, 0.75)
+        "pc90" => (Kind.Percentile, 0.9)
+        "pc95" => (Kind.Percentile, 0.95)
+        "pc98" => (Kind.Percentile, 0.98)
+        "pc99" => (Kind.Percentile, 0.99)
+        _ => fail Bad { why: "Bloodsaw can't work out $kind. It has count, cardinality, sum, avg, min, max, median, pc75, pc90, pc95, pc98 and pc99" }
+    }
+    if metric.len() == 0 { fail Bad { why: "$kind needs a metric, such as @duration" } }
+    .Some(Measure { kind: k, field: metric.clone(), share })
+}
+
+/// `POST /api/v2/logs/analytics/aggregate`
+priv fn aggregate(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad, Bad, SearchError, NoAnswer } {
+    let c = std.json.Cursor.new(body)
+    only(c, ["compute", "filter", "group_by", "options", "page"], "an aggregation")?
+    let q = read_filter(c, ask.now)?
+    // What to work out: its measure, its step of time, and its place in its cut.
+    let wants: Vec<(Option<Measure>, i64)> = []
+    if c.opt_field("compute")? is .Some(list) {
+        let e = list
+        while e.next_elem()? is .Some(x) {
+            only(x, ["aggregation", "metric", "type", "interval"], "compute")?
+            let kind = text_or(x, "type", "total")?
+            if kind != "total" && kind != "timeseries" { fail Bad { why: "A calculation is a total or a timeseries, and not $kind" } }
+            wants.push((read_measure(text_or(x, "aggregation", "count")?, text_or(x, "metric", "")?)?, if kind == "timeseries" { span(text_or(x, "interval", "5m")?)? } else { 0 }))
+        }
+    }
+    if wants.len() == 0 { wants.push((.None, 0)) }
+    let by: Vec<str> = []
+    let limits: Vec<u64> = []
+    let sorts: Vec<(Option<Measure>, bool, bool)> = []
+    if c.opt_field("group_by")? is .Some(list) {
+        let e = list
+        while e.next_elem()? is .Some(x) {
+            only(x, ["facet", "limit", "sort"], "group_by")?
+            let facet = text_or(x, "facet", "")?
+            if facet.len() == 0 { fail Bad { why: "group_by needs a facet, such as service or @http.status_code" } }
+            by.push(facet)
+            let limit = number_or(x, "limit", 10)?
+            if limit == 0 || limit > 10_000 { fail Bad { why: "A group_by gives 1 to 10000 groups" } }
+            limits.push(limit)
+            let sort: (Option<Measure>, bool, bool) = (.None, true, false)
+            if x.opt_field("sort")? is .Some(s) {
+                only(s, ["aggregation", "metric", "order", "type"], "sort")?
+                let order = text_or(s, "order", "desc")?
+                if order != "asc" && order != "desc" { fail Bad { why: "Groups are sorted asc or desc, and not $order" } }
+                let kind = text_or(s, "type", "alphabetical")?
+                sort = (if kind == "measure" { read_measure(text_or(s, "aggregation", "count")?, text_or(s, "metric", "")?)? } else { .None }, order == "desc", kind == "alphabetical")
+            }
+            sorts.push(move sort)
+        }
+    }
+    // The first cut says which groups there are, and what they are sorted by.
+    let first = Cut { by: by.clone() }
+    for (m, step) in wants { if step == 0 && m is .Some(x) { first.measures.push(x.clone()) } }
+    for (m, _, _) in sorts { if m is .Some(x) { first.measures.push(x.clone()) } }
+    q.cuts.push(move first)
+    for (m, step) in wants { if step > 0 { q.cuts.push(Cut { by: by.clone(), step, measures: if m is .Some(x) { [x.clone()] } else { [] } }) } }
+    let a = answer(q)?
+    let groups = a.cuts[0].clone()
+    let totals: u64 = 0
+    for (m, step) in wants { if step == 0 && m is .Some(_) { totals += 1 } }
+    let kept = choose_groups(groups, limits, sorts, totals, 0)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"meta\":{\"status\":\"done\",\"elapsed\":${(std.perf.now_ns() - t0) / 1_000_000}},\"data\":{\"buckets\":[")
+    for i in 0..kept.len() {
+        let g = kept[i].clone()
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"by\":{")
+        for k in 0..by.len() {
+            if k > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, by[k])
+            out.push_byte(':')
+            push_value(mut out, g.keys[k].0, g.keys[k].1)
+        }
+        out.push_str("},\"computes\":{")
+        let total: u64 = 0
+        let series: u64 = 1
+        for w in 0..wants.len() {
+            if w > 0 { out.push_byte(',') }
+            out.push_str("\"c$w\":")
+            let (m, step) = wants[w].clone()
+            if step == 0 {
+                if m is .None { out.push_u64(g.count) } else {
+                    push_result(mut out, g.values[total])
+                    total += 1
+                }
+                continue
+            }
+            out.push_byte('[')
+            let n: u64 = 0
+            for x in a.cuts[series] {
+                if x.keys != g.keys { continue }
+                if n > 0 { out.push_byte(',') }
+                n += 1
+                out.push_str("{\"time\":\"${show_time(x.at)}\",\"value\":")
+                if m is .None { out.push_u64(x.count) } else { push_result(mut out, x.values[0]) }
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+            series += 1
+        }
+        out.push_str("}}")
+    }
+    out.push_str("]}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_result(mut out: std.bytes.Bytes, x: Option<f64>) { if x is .Some(v) { out.push_str(show_f64(v)) } else { out.push_str("null") } }
+
+/// The first groups by each field in turn: ten services, and of each of them ten hosts.
+priv fn choose_groups(groups: Vec<Group>, limits: Vec<u64>, sorts: Vec<(Option<Measure>, bool, bool)>, totals: u64, depth: u64) -> Vec<Group> {
+    if depth == limits.len() || groups.len() == 0 { return groups.clone() }
+    // What each value of this field has together.
+    let names: Map<str, u64> = Map.new()
+    let sets: Vec<Vec<Group>> = []
+    for g in groups {
+        let name = "${g.keys[depth].0} ${g.keys[depth].1}"
+        match names.lookup(name) {
+            .Some(i) => sets[i].push(g.clone())
+            .None => {
+                names.insert(name, sets.len())
+                sets.push([g.clone()])
+            }
+        }
+    }
+    // The place of the measure that this field is sorted by.
+    let place = totals
+    for i in 0..depth { if sorts[i].0 is .Some(_) { place += 1 } }
+    let (measure, down, by_name) = sorts[depth].clone()
+    let weight: Vec<(f64, u64)> = []
+    for i in 0..sets.len() {
+        let sum = 0.0
+        for g in sets[i] { sum += if measure is .Some(_) { g.values[place] ?? 0.0 } else { g.count.to_f64() } }
+        weight.push((sum, i))
+    }
+    weight.sort_by { a, b =>
+        let c: Ordering = if by_name { sets[a.1][0].keys[depth].1.cmp(sets[b.1][0].keys[depth].1) } else if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        (if down { c.reverse() } else { c }).then(a.1.cmp(b.1))
+    }
+    let out: Vec<Group> = []
+    for i in 0..std.num.min(limits[depth], weight.len()) { for g in choose_groups(sets[weight[i].1], limits, sorts, totals, depth + 1) { out.push(g.clone()) } }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The page
+
+/// Everything that the page shows, from one question.
+priv fn view(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad, Bad, SearchError, NoAnswer } {
+    let c = std.json.Cursor.new(body)
+    only(c, ["query", "from", "to", "lines", "after", "oldest", "step", "split", "facets", "patterns"], "a view")?
+    let q = Question { filter: parse_search(text_or(c, "query", "")?)?, from: moment(text_or(c, "from", "now-15m")?, ask.now)?, to: moment(text_or(c, "to", "now")?, ask.now)? + 1 }
+    q.lines = std.num.min(number_or(c, "lines", 0)?, 1000)
+    let after = text_or(c, "after", "")?
+    if after.len() > 0 { q.after = .Some(LineId.parse(after) ?? fail Bad { why: "This cursor isn't one of Bloodsaw's" }) }
+    if c.opt_field("oldest")? is .Some(x) { q.newest = !x.as_bool()? }
+    let step = number_or(c, "step", 0)?.to_i64() * MS
+    if step > 0 {
+        let split = text_or(c, "split", "status")?
+        q.cuts.push(Cut { by: if split.len() > 0 { [split] } else { [] }, step })
+    }
+    let facets: Vec<str> = []
+    if c.opt_field("facets")? is .Some(list) {
+        let e = list
+        while e.next_elem()? is .Some(x) { facets.push(x.as_str()?) }
+    }
+    for f in facets { q.cuts.push(Cut { by: [f.clone()] }) }
+    if c.opt_field("patterns")? is .Some(x) && x.as_bool()? {
+        q.patterns = true
+        q.step = step
+    }
+    let a = answer(q)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"from\":${q.from / MS},\"to\":${q.to / MS},\"total\":${a.total},\"scanned\":${a.scanned},\"blocks\":${a.blocks},\"skipped\":${a.skipped},\"lines\":[")
+    for i in 0..a.lines.len() {
+        if i > 0 { out.push_byte(',') }
+        push_line(mut out, a.lines[i])
+    }
+    out.push_str("],\"chart\":[")
+    let first: u64 = if step > 0 { 1 } else { 0 }
+    if step > 0 { for i in 0..a.cuts[0].len() {
+        let g = a.cuts[0][i].clone()
+        if i > 0 { out.push_byte(',') }
+        out.push_str("[${g.at / MS},${std.json.encode(if g.keys.len() > 0 { g.keys[0].1 } else { "" })},${g.count}]")
+    } }
+    out.push_str("],\"facets\":[")
+    for i in 0..facets.len() {
+        if i > 0 { out.push_byte(',') }
+        let groups = a.cuts[first + i].clone()
+        out.push_str("{\"field\":${std.json.encode(facets[i])},\"different\":${groups.len()},\"values\":[")
+        for k in 0..std.num.min(groups.len(), 50) {
+            if k > 0 { out.push_byte(',') }
+            out.push_str("[")
+            push_value(mut out, groups[k].keys[0].0, groups[k].keys[0].1)
+            out.push_str(",${groups[k].count}]")
+        }
+        out.push_str("]}")
+    }
+    out.push_str("],\"patterns\":[")
+    for i in 0..std.num.min(a.patterns.len(), 200) {
+        if i > 0 { out.push_byte(',') }
+        push_pattern(mut out, a.patterns[i])
+    }
+    out.push_str("],\"different\":${a.patterns.len()},\"silent\":${a.silent},\"took\":${ms_since(t0)}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn push_line(mut out: std.bytes.Bytes, l: Line) {
+    out.push_str("{\"id\":\"${l.id.show()}\",\"ts\":\"${show_time(l.id.ts)}\",\"fields\":[")
+    for i in 0..l.fields.len() {
+        if i > 0 { out.push_byte(',') }
+        let (key, tag, text) = l.fields[i].clone()
+        out.push_byte('[')
+        std.json.push_str(mut out, key)
+        out.push_byte(',')
+        push_value(mut out, tag, text)
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+}
+
+/// The pieces of a pattern: texts, with `null` where words change.
+pub fn push_pieces(mut out: std.bytes.Bytes, p: Vec<u8>) {
+    out.push_byte('[')
+    let from: u64 = 0
+    let any = false
+    for i in 0..=p.len() {
+        if i < p.len() && p[i] < HOLE_UUID { continue }
+        if i > from {
+            if any { out.push_byte(',') }
+            any = true
+            std.json.push_str(mut out, std.text.from_utf8_lossy(p.view_range(from, i)))
+        }
+        if i < p.len() {
+            if any { out.push_byte(',') }
+            any = true
+            out.push_str("null")
+        }
+        from = i + 1
+    }
+    out.push_byte(']')
+}
+
+priv fn push_pattern(mut out: std.bytes.Bytes, p: Pattern) {
+    out.push_str("{\"text\":")
+    push_pieces(mut out, p.text)
+    out.push_str(",\"search\":${std.json.encode(p.search())},\"count\":${p.count},\"first\":${p.first / MS},\"last\":${p.last / MS},\"sample\":${std.json.encode(p.sample)},\"status\":{")
+    for i in 0..p.status.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("${std.json.encode(p.status[i].0)}:${p.status[i].1}")
+    }
+    out.push_str("},\"steps\":[")
+    for i in 0..p.steps.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("[${p.steps[i].0 / MS},${p.steps[i].1}]")
+    }
+    out.push_str("]}")
+}
+
+/// A search that finds the lines of a pattern: its words in their order, with a star for each hole.
+pub fn Pattern.search(p: Pattern) -> str {
+    let out = "pattern:\""
+    let last = ""
+    for (a, b) in pieces_of(p.text) {
+        let w = if p.text[a] >= HOLE_UUID { "*" } else { std.text.from_utf8_lossy(p.text.view_range(a, b)) }
+        if last.len() > 0 { out.push(" ") }
+        out.push(w)
+        last = w
+    }
+    out.push("\"")
+    out
+}
+
+/// The fields that lines have, with how many lines have each: from the tables in memory, and from some of the blocks.
+pub fn known_fields(from: i64, to: i64) -> Vec<(str, u64, u64)> needs { Store, std.sys.Fs } {
+    let all: Map<str, (u64, u64)> = Map.new()
+    let gens = Store.fields(mut all)
+    let blocks = Store.blocks(from, to, gens)
+    // At most forty of them, spread over the time.
+    let step = std.num.max(blocks.len() / 40, 1)
+    let i: u64 = 0
+    while i < blocks.len() {
+        let read: Option<Vec<(str, u64, u64)>> = try fields_of(blocks[i])
+        for (key, n, values) in read ?? [] { note_field(mut all, key, n * step, values) }
+        i += step
+    }
+    let out: Vec<(str, u64, u64)> = []
+    for (key, (n, values)) in move all.into_entries() { out.push((move key, n, values)) }
+    out.sort_by { a, b => b.1.cmp(a.1).then(a.0.cmp(b.0)) }
+    out
+}
+
+pub fn note_field(mut all: Map<str, (u64, u64)>, key: str, n: u64, values: u64) {
+    let (a, b) = all.lookup(key) ?? (0, 0)
+    all.insert(key.clone(), (a + n, std.num.max(b, values)))
+}
+
+priv fn fields_of(b: BlockRef) -> Vec<(str, u64, u64)> needs { Store, std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    provide { Source.File(Store.path_of(b)) } {
+        let t = open_block(b.info)?
+        [(c.key.clone(), c.file.filled, c.file.values) for c in t.cols]
+    }
+}
+
+priv fn fields_json(ask: Ask) -> str needs { Store, std.sys.Fs } fails { Bad } {
+    let out = "{\"fields\":["
+    let list = known_fields(moment(if ask.get("from").len() > 0 { ask.get("from") } else { "now-1d" }, ask.now)?, moment(if ask.get("to").len() > 0 { ask.get("to") } else { "now" }, ask.now)? + 1)
+    for i in 0..list.len() {
+        if i > 0 { out.push(",") }
+        out.push("[${std.json.encode(list[i].0)},${list[i].1},${list[i].2}]")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn one_line(id: str) -> str needs { Store, std.sys.Fs, std.tasks.Tasks } fails { Bad, NoAnswer } {
+    let .Some(i) = LineId.parse(id) else { fail Bad { why: "This isn't the id of a line" } }
+    let .Some(l) = find_line(i)? else { fail Bad { why: "This line isn't there any more" } }
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, l)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn status_json(ask: Ask) -> str needs { Store, Desk } {
+    let t = Store.totals()
+    let s = Desk.read()
+    let firing: u64 = 0
+    for a in s.alerts { if a.since > 0 { firing += 1 } }
+    let views = "["
+    for i in 0..s.views.len() { views.push("${if i > 0 { "," } else { "" }}{\"name\":${std.json.encode(s.views[i].name)},\"query\":${std.json.encode(s.views[i].query)}}") }
+    views.push("]")
+    "{\"version\":\"$VERSION\",\"home\":${std.json.encode(ask.home)},\"key\":${std.json.encode(s.key)},\"send_key\":${std.json.encode(s.send_key)},\"lines\":${t.lines},\"bytes\":${t.bytes},\"raw\":${t.raw},\"blocks\":${t.blocks},\"first\":${t.first / MS},\"last\":${t.last / MS},\"refused\":${t.refused},\"full\":${t.full},\"alerts\":${s.alerts.len()},\"firing\":$firing,\"views\":$views}"
+}
+
+/// The key for senders, and the saved searches.
+priv fn change_settings(body: Vec<u8>) -> str needs { Desk } fails { std.json.Bad, Bad, std.sys.IoError, SearchError } {
+    let c = std.json.Cursor.new(body)
+    only(c, ["send_key", "views"], "the settings")?
+    let key: Option<str> = if c.opt_field("send_key")? is .Some(x) { .Some(x.as_str()?.trim().clone()) } else { .None }
+    let views: Option<Vec<View>> = .None
+    if c.opt_field("views")? is .Some(list) {
+        let out: Vec<View> = []
+        let e = list
+        while e.next_elem()? is .Some(x) {
+            let v = View { name: text_or(x, "name", "")?, query: text_or(x, "query", "")? }
+            let _ = parse_search(v.query)?
+            if v.name.len() == 0 { fail Bad { why: "A saved search needs a name" } }
+            out.push(move v)
+        }
+        views = .Some(out)
+    }
+    change_desk({ mut s =>
+        if key is .Some(k) { s.send_key = k.clone() }
+        if views is .Some(v) { s.views = v.clone() }
+    })?
+    "{}"
+}
+
+test "times in questions" {
+    let now: i64 = 1_798_711_872_000_000_000
+    assert moment("now", now)? == now && moment("now-15m", now)? == now - 900 * SECOND && moment("now-2d", now)? == now - 2 * DAY_NS
+    assert moment("2026-12-31T10:11:12Z", now)? == now && moment("1798711872000", now)? == now
+    for bad in ["yesterday", "now-", "now-5x", "now/d", ""] {
+        let r: Option<i64> = try moment(bad, now)
+        assert r.is_none()
+    }
+    assert span("5m")? == 300 * SECOND && span("60000")? == 60 * SECOND
+}
+
+test "attributes become objects again" {
+    let out = std.bytes.Bytes.new()
+    push_nested(mut out, [("http.status_code", TAG_NUM, "200"), ("a", TAG_STR, "x\"y"), ("http.url.path", TAG_STR, "/"), ("a.b", TAG_NUM, "1"), ("l", TAG_JSON, "[1]")])
+    assert out.to_str()? == "{\"http\":{\"status_code\":200,\"url\":{\"path\":\"/\"}},\"a\":\"x\\\"y\",\"a.b\":1,\"l\":[1]}"
+}

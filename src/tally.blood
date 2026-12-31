@@ -1,0 +1,212 @@
+/// What can be worked out from the numbers and values of a field: sums, the smallest and the largest, percentiles, and how
+/// many different ones there are.
+namespace bloodsaw
+
+@derive(Copy, Eq)
+pub enum Kind { Sum, Avg, Min, Max, Percentile, Different }
+
+/// `p95` of `@duration`
+pub struct Measure { pub kind: Kind, pub field: str, pub share: f64 = 0.5 }
+
+/// Up to this many different values are counted one by one. More are estimated, to about one percent.
+const COUNTED: u64 = 200_000
+/// Up to this many different numbers are kept exactly for percentiles.
+const SPREAD_MAX: u64 = 50_000
+
+/// How many different values there are, by a number for each.
+priv struct Different {
+    seen: Set<u64> = Set.new()
+    /// The longest row of zeros in each of 16,384 groups (HyperLogLog), once there are too many to count.
+    rows: Vec<u8> = []
+}
+
+const GROUPS: u64 = 16_384
+
+@overflow(wrap)
+priv fn Different.add(mut d: Different, h: u64) {
+    if d.rows.len() > 0 {
+        let x = std.hash.mix64(h)
+        let i = x >> 50
+        let rank = (x << 14 | 1u64 << 13).leading_zeros().to_u8() + 1
+        if rank > d.rows[i] { d.rows[i] = rank }
+        return
+    }
+    let _ = d.seen.insert(h)
+    if d.seen.len() > COUNTED { d.estimate() }
+}
+
+priv fn Different.estimate(mut d: Different) {
+    if d.rows.len() > 0 { return }
+    let old = std.mem.replace(mut d.seen, Set.new())
+    d.rows = Vec.filled(GROUPS, 0)
+    for h in old.items_view() { d.add(h) }
+}
+
+priv fn Different.absorb(mut d: Different, other: Different) {
+    if other.rows.len() > 0 {
+        d.estimate()
+        for i in 0..GROUPS { if other.rows[i] > d.rows[i] { d.rows[i] = other.rows[i] } }
+        return
+    }
+    for h in other.seen.items_view() { d.add(h) }
+}
+
+priv fn Different.len(d: Different) -> f64 {
+    if d.rows.len() == 0 { return d.seen.len().to_f64() }
+    let m = GROUPS.to_f64()
+    let sum = 0.0
+    let empty: u64 = 0
+    for r in d.rows {
+        sum += 1.0 / (1u64 << r.to_u64()).to_f64()
+        if r == 0 { empty += 1 }
+    }
+    let guess = 0.7213 / (1.0 + 1.079 / m) * m * m / sum
+    if guess < 2.5 * m && empty > 0 { guess = m * (m / empty.to_f64()).ln() }
+    guess.round()
+}
+
+/// How often every number came by. With very many different ones it keeps the first twelve bits of each, which is right to
+/// a fortieth of a percent.
+priv struct Spread { counts: Map<u64, u64> = Map.new(), rough: bool = false }
+
+@overflow(wrap)
+priv fn rounded(bits: u64) -> u64 { bits & 0xffff_fe00_0000_0000 | 0x100_0000_0000 }
+
+priv fn Spread.add(mut s: Spread, bits: u64, n: u64) {
+    let _ = s.counts.update_or_insert(if s.rough { rounded(bits) } else { bits }, { => n }, { mut x => x += n })
+    if !s.rough && s.counts.len() > SPREAD_MAX { s.make_rough() }
+}
+
+priv fn Spread.make_rough(mut s: Spread) {
+    if s.rough { return }
+    s.rough = true
+    let all = std.mem.replace(mut s.counts, Map.new())
+    for (bits, n) in move all.into_entries() { s.add(bits, n) }
+}
+
+priv fn Spread.absorb(mut s: Spread, other: Spread) {
+    if other.rough { s.make_rough() }
+    other.counts.for_each({ bits, n => s.add(bits, n) })
+}
+
+/// The number that a share of all numbers stays below. Between two numbers it is in between.
+priv fn Spread.at(s: Spread, share: f64) -> Option<f64> {
+    let all: Vec<(f64, u64)> = []
+    let n: u64 = 0
+    s.counts.for_each({ bits, k =>
+        all.push((std.f64.from_bits(bits), k))
+        n += k
+    })
+    if n == 0 { return .None }
+    all.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let place = std.f64.clamp(share, 0.0, 1.0) * (n - 1).to_f64()
+    let i = place.floor().to_u64()
+    let low: Option<f64> = .None
+    let before: u64 = 0
+    for (x, k) in all {
+        before += k
+        if low is .None && before > i { low = .Some(x) }
+        if low is .Some(a) && before > i + 1 || before == n { return .Some((low ?? x) + (x - (low ?? x)) * (place - place.floor())) }
+    }
+    .None
+}
+
+/// What a measure has added up so far, for every group.
+pub struct Tally {
+    kind: Kind
+    n: Vec<u64> = []
+    x: Vec<f64> = []
+    spreads: Vec<Spread> = []
+    sets: Vec<Different> = []
+}
+
+pub fn Tally.new(m: Measure) -> Tally { Tally { kind: m.kind } }
+
+/// Makes room for this many groups.
+pub fn Tally.grow(mut t: Tally, groups: u64) {
+    match t.kind {
+        .Percentile => while t.spreads.len() < groups { t.spreads.push(Spread {}) }
+        .Different => while t.sets.len() < groups { t.sets.push(Different {}) }
+        _ => while t.n.len() < groups {
+            t.n.push(0)
+            t.x.push(0.0)
+        }
+    }
+}
+
+pub fn Tally.add(mut t: Tally, g: u64, x: f64) {
+    match t.kind {
+        .Percentile => t.spreads[g].add(x.to_bits(), 1)
+        .Different => {}
+        _ => {
+            let first = t.n[g] == 0
+            t.n[g] += 1
+            match t.kind {
+                .Min => if first || x < t.x[g] { t.x[g] = x }
+                .Max => if first || x > t.x[g] { t.x[g] = x }
+                _ => t.x[g] += x
+            }
+        }
+    }
+}
+
+/// Adds a value by its hash, for `Different`.
+pub fn Tally.see(mut t: Tally, g: u64, h: u64) { t.sets[g].add(h) }
+
+/// Adds what another tally has for one of its groups.
+pub fn Tally.absorb(mut t: Tally, g: u64, other: Tally, from: u64) {
+    match t.kind {
+        .Percentile => if from < other.spreads.len() { t.spreads[g].absorb(other.spreads[from]) }
+        .Different => if from < other.sets.len() { t.sets[g].absorb(other.sets[from]) }
+        _ => {
+            if from >= other.n.len() || other.n[from] == 0 { return }
+            let first = t.n[g] == 0
+            t.n[g] += other.n[from]
+            let x = other.x[from]
+            match t.kind {
+                .Min => if first || x < t.x[g] { t.x[g] = x }
+                .Max => if first || x > t.x[g] { t.x[g] = x }
+                _ => t.x[g] += x
+            }
+        }
+    }
+}
+
+/// The result for a group. Nothing if it had no numbers.
+pub fn Tally.result(t: Tally, g: u64, share: f64) -> Option<f64> {
+    match t.kind {
+        .Percentile => if g < t.spreads.len() { t.spreads[g].at(share) } else { .None }
+        .Different => .Some(if g < t.sets.len() { t.sets[g].len() } else { 0.0 })
+        _ => {
+            if g >= t.n.len() || t.n[g] == 0 { return .None }
+            .Some(if t.kind == .Avg { t.x[g] / t.n[g].to_f64() } else { t.x[g] })
+        }
+    }
+}
+
+test "tallies, also when they are put together" {
+    let all = [Kind.Sum, .Avg, .Min, .Max, .Percentile]
+    let want: [f64; 5] = [4950.0, 49.5, 0.0, 99.0, 49.5]
+    for i in 0..5u64 {
+        let a = Tally.new(Measure { kind: all[i], field: "" })
+        let b = Tally.new(Measure { kind: all[i], field: "" })
+        a.grow(1)
+        b.grow(2)
+        for k in 0..100u64 { if k % 3 == 0 { a.add(0, k.to_f64()) } else { b.add(1, k.to_f64()) } }
+        a.absorb(0, b, 1)
+        assert a.result(0, 0.5) == .Some(want[i])
+    }
+}
+
+test "many different values are estimated well" {
+    let a = Tally.new(Measure { kind: .Different, field: "" })
+    let b = Tally.new(Measure { kind: .Different, field: "" })
+    a.grow(1)
+    b.grow(1)
+    for i in 0..1000u64 { a.see(0, std.hash.mix64(i % 500 + 1)) }
+    assert a.result(0, 0.0) == .Some(500.0)
+    for i in 0..500_000u64 { b.see(0, std.hash.mix64(i + 1)) }
+    a.absorb(0, b, 0)
+    let n = a.result(0, 0.0) ?? 0.0
+    assert n > 485_000.0 && n < 515_000.0
+}

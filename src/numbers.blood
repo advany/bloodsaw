@@ -1,0 +1,205 @@
+/// Whole numbers, made small before they are squeezed. Each becomes its distance to the smallest one, or its step from
+/// the one before. Then all lowest bytes stand together, all second bytes, and so on, which squeezes well.
+///
+///     u8 how (1 for steps) and bytes for each number, u64 base, lowest bytes…, second bytes…
+namespace bloodsaw
+
+/// How many bits a number needs.
+@inline
+@overflow(wrap)
+pub fn bits_of(x: u64) -> u64 { 64 - x.leading_zeros() }
+
+/// A step up or down as a number without a sign: 0, -1, 1, -2, 2…
+@inline
+@overflow(wrap)
+priv fn zigzag(x: u64) -> u64 { x << 1 ^ (x.to_i64() >> 63).to_u64() }
+
+@inline
+@overflow(wrap)
+priv fn unzigzag(x: u64) -> u64 { x >> 1 ^ (0 - (x & 1)) }
+
+/// What storing these numbers would cost, in bits for each, after squeezing.
+pub struct Cost { pub plain: u64, pub steps: u64 }
+
+@overflow(wrap)
+pub fn cost_of(xs: [u64]) -> Cost {
+    if xs.len() == 0 { return Cost { plain: 0, steps: 0 } }
+    let low = std.u64.MAX
+    let high: u64 = 0
+    let sum: u64 = 0
+    let last = xs[0]
+    for x in xs {
+        if x < low { low = x }
+        if x > high { high = x }
+        sum += bits_of(zigzag(x - last))
+        last = x
+    }
+    Cost { plain: bits_of(high - low), steps: sum / xs.len() }
+}
+
+@overflow(wrap)
+pub fn push_numbers(mut out: Vec<u8>, xs: [u64]) {
+    let n = xs.len()
+    if n == 0 { return }
+    let low = std.u64.MAX
+    let high: u64 = 0
+    // All steps on top of each other: the highest bit says how wide they are.
+    let all: u64 = 0
+    let sum: u64 = 0
+    let last = xs[0]
+    for x in xs {
+        if x < low { low = x }
+        if x > high { high = x }
+        let step = zigzag(x - last)
+        all = all | step
+        sum += bits_of(step)
+        last = x
+    }
+    let steps = sum < bits_of(high - low) * n
+    let width = (bits_of(if steps { all } else { high - low }) + 7) / 8
+    let base = if steps { xs[0] } else { low }
+    out.push((if steps { 16 } else { 0 }) | width.to_u8())
+    out.push_u64_le(base)
+    let at = out.len()
+    out.resize_u8(at + n * width, 0)
+    for k in 0..width {
+        let to = out.slice_mut(at + k * n, at + k * n + n)
+        let shift = k * 8
+        if steps {
+            let before = base
+            for i in 0..n {
+                to[i] = (zigzag(xs[i] - before) >> shift).to_u8()
+                before = xs[i]
+            }
+        } else {
+            for i in 0..n { to[i] = ((xs[i] - base) >> shift).to_u8() }
+        }
+    }
+}
+
+/// How many bytes `n` numbers take that start here.
+pub fn numbers_len(b: [u8], at: u64, n: u64) -> u64 { if n == 0 { 0 } else { 9 + (b[at] & 15).to_u64() * n } }
+
+/// Reads `n` numbers back, and moves on.
+@overflow(wrap)
+pub fn read_numbers(b: [u8], mut at: u64, n: u64) -> Vec<u64> {
+    if n == 0 { return [] }
+    let steps = b[at] & 16 != 0
+    let width = (b[at] & 15).to_u64()
+    let base = std.bytes.load_u64_le(b, at + 1)
+    let out: Vec<u64> = Vec.filled(n, 0)
+    at += 9
+    if width > 0 { widen(b[at..at + n], mut out) }
+    for k in 1..width { widen_more(b[at + k * n..at + k * n + n], k * 8, mut out) }
+    at += width * n
+    if steps { add_up(base, mut out) } else { lift(base, mut out) }
+    out
+}
+
+@overflow(wrap)
+priv fn widen(from: [u8], mut to: [u64]) { for i in 0..to.len() { to[i] = from[i].to_u64() } }
+
+@overflow(wrap)
+priv fn widen_more(from: [u8], shift: u64, mut to: [u64]) { for i in 0..to.len() { to[i] = to[i] | from[i].to_u64() << shift } }
+
+@overflow(wrap)
+priv fn lift(base: u64, mut to: [u64]) { for i in 0..to.len() { to[i] = to[i] + base } }
+
+@overflow(wrap)
+priv fn add_up(base: u64, mut to: [u64]) {
+    let x = base
+    for i in 0..to.len() {
+        x += unzigzag(to[i])
+        to[i] = x
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Codes: small numbers, one for each line
+
+/// Bits for each code when there are this many values, and 0 for "no value". A column in which every line has the only
+/// value there is needs none.
+pub fn code_width(values: u64, full: bool) -> u8 {
+    if values == 1 && full { 0 } else if values < 2 { 1 } else if values < 4 { 2 } else if values < 16 { 4 } else if values < 256 { 8 } else { 16 }
+}
+
+@overflow(wrap)
+pub fn push_codes(mut out: Vec<u8>, codes: [u16], width: u8) {
+    let n = codes.len()
+    let at = out.len()
+    out.resize_u8(at + codes_len(n, width), 0)
+    let to = out.slice_mut(at, at + codes_len(n, width))
+    if width == 8 {
+        for i in 0..n { to[i] = codes[i].to_u8() }
+    } else if width == 16 {
+        for i in 0..n { to[i] = codes[i].to_u8() }
+        for i in 0..n { to[n + i] = (codes[i] >> 8).to_u8() }
+    } else if width == 4 {
+        for i in 0..n { to[i >> 1] = to[i >> 1] | codes[i].to_u8() << ((i & 1) * 4).to_u8() }
+    } else if width == 2 {
+        for i in 0..n { to[i >> 2] = to[i >> 2] | codes[i].to_u8() << ((i & 3) * 2).to_u8() }
+    } else if width == 1 {
+        for i in 0..n { to[i >> 3] = to[i >> 3] | codes[i].to_u8() << (i & 7).to_u8() }
+    }
+}
+
+/// How many bytes `n` codes take.
+pub fn codes_len(n: u64, width: u8) -> u64 { (n * width.to_u64() + 7) / 8 }
+
+@overflow(wrap)
+pub fn read_codes(from: [u8], width: u8, mut to: [u16]) {
+    let n = to.len()
+    if width == 0 {
+        for i in 0..n { to[i] = 1 }
+    } else if width == 8 {
+        let b = from[..n]
+        for i in 0..n { to[i] = b[i].to_u16() }
+    } else if width == 16 {
+        let low = from[..n]
+        let high = from[n..n * 2]
+        for i in 0..n { to[i] = low[i].to_u16() | high[i].to_u16() << 8 }
+    } else if width == 4 {
+        for i in 0..n { to[i] = ((from[i >> 1] >> ((i & 1) * 4).to_u8()) & 15).to_u16() }
+    } else if width == 2 {
+        for i in 0..n { to[i] = ((from[i >> 2] >> ((i & 3) * 2).to_u8()) & 3).to_u16() }
+    } else {
+        for i in 0..n { to[i] = ((from[i >> 3] >> (i & 7).to_u8()) & 1).to_u16() }
+    }
+}
+
+test "numbers come back" {
+    let up: Vec<u64> = [1_000_000 + i * i for i in 0..500u64]
+    let mixed: Vec<u64> = [std.hash.mix64(i + 1) >> (i % 64) for i in 0..500u64]
+    let sets: Vec<Vec<u64>> = [[], [7], [5, 5, 5], [0, std.u64.MAX, 1], [9, 8, 7, 300], up, mixed]
+    let out: Vec<u8> = [1, 2, 3]
+    for xs in sets { push_numbers(mut out, xs) }
+    let at: u64 = 3
+    for xs in sets {
+        let before = at
+        let len = if xs.len() == 0 { 0 } else { numbers_len(out, at, xs.len()) }
+        assert read_numbers(out, mut at, xs.len()) == xs
+        assert at - before == len
+    }
+    assert at == out.len()
+}
+
+test "numbers that go up slowly take one byte each" {
+    let out: Vec<u8> = []
+    push_numbers(mut out, [1_700_000_000_000 + i * 3 for i in 0..1000u64])
+    assert out.len() == 1009
+    assert cost_of([10, 11, 12]).steps == 1
+}
+
+test "codes come back" {
+    for width in [1u8, 2, 4, 8, 16] {
+        let max: u64 = if width == 16 { 60_000 } else { (1u64 << width.to_u64()) - 1 }
+        let codes: Vec<u16> = [(std.hash.mix64(i + 1) % (max + 1)).to_u16() for i in 0..1001u64]
+        let out: Vec<u8> = []
+        push_codes(mut out, codes, width)
+        assert out.len() == codes_len(1001, width)
+        let back: Vec<u16> = Vec.filled(1001, 9)
+        read_codes(out, width, mut back)
+        assert back == codes
+    }
+    assert code_width(1, true) == 0 && code_width(1, false) == 1 && code_width(3, false) == 2 && code_width(15, true) == 4 && code_width(255, true) == 8 && code_width(256, true) == 16
+}

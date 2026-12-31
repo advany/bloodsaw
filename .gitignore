@@ -1,0 +1,10 @@
+node_modules/
+/bloodsaw
+/dist/
+/bloodsaw-data/
+/bloodsaw-demo/
+*.log
+.DS_Store
+/dev.sh
+/run.sh
+__pycache__/

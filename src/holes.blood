@@ -1,0 +1,763 @@
+/// What stood in the holes of a pattern. All words from one hole are of the same kind: port numbers, addresses, ids of
+/// one length. So each hole gets a stream of its own, in a form that fits its words, and is much smaller than text.
+///
+/// Long words, such as ids, go to a pool instead. The block keeps each of them once, however many lines name it.
+namespace bloodsaw
+
+/// Words from one hole, one after another.
+pub struct Words {
+    pub bytes: Vec<u8> = []
+    pub ends: Vec<u32> = []
+}
+
+@inline
+pub fn Words.len(w: Words) -> u64 { w.ends.len() }
+
+@inline
+@overflow(wrap)
+pub fn Words.at(w: Words, i: u64) -> [u8] from { w } {
+    let from = if i == 0 { 0 } else { w.ends[i - 1].to_u64() }
+    w.bytes.view_range(from, w.ends[i].to_u64())
+}
+
+pub fn Words.push(mut w: Words, word: [u8]) {
+    w.bytes.push_bytes(word)
+    w.ends.push(w.bytes.len().to_u32())
+}
+
+pub fn Words.clear(mut w: Words) {
+    w.bytes.clear()
+    w.ends.clear()
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Pools
+
+pub const STYLE_NUMBER: u8 = 0
+/// Hexadecimal digits, all of one length, in small letters or in capitals.
+pub const STYLE_HEX: u8 = 1
+pub const STYLE_HEX_UP: u8 = 2
+pub const STYLE_UUID: u8 = 3
+pub const STYLE_TEXT: u8 = 4
+
+pub struct Pool {
+    pub style: u8
+    /// Hexadecimal digits of each word.
+    pub digits: u64 = 0
+    pub words: Dict = Dict {}
+}
+
+/// How many bytes each word takes, or 0 if that differs.
+pub fn Pool.width(p: Pool) -> u64 { if p.style == STYLE_NUMBER { 8 } else if p.style == STYLE_TEXT { 0 } else { (p.digits + 1) / 2 } }
+
+priv fn pool_for(mut pools: Vec<Pool>, style: u8, digits: u64) -> u64 {
+    for i in 0..pools.len() { if pools[i].style == style && pools[i].digits == digits { return i } }
+    // There can be at most 255. More lengths of hexadecimal ids than that are just text.
+    if pools.len() >= 200 && style != STYLE_TEXT { return pool_for(mut pools, STYLE_TEXT, 0) }
+    pools.push(Pool { style, digits })
+    pools.len() - 1
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Writing
+
+// The forms that a stream can have.
+/// Every word is the same.
+pub const SAME: u8 = 0
+/// At most 256 different words.
+pub const FEW: u8 = 1
+/// Numbers with always the same between them, such as `10.0.0.1`, `core42` and `7`.
+pub const SHAPE: u8 = 2
+pub const HEX: u8 = 3
+/// Numbers with a point, without zeros at the end, and something after it, such as `12.5ms`.
+pub const FRACTION: u8 = 4
+pub const TEXT: u8 = 5
+pub const POOLED: u8 = 6
+
+const MOST_PARTS: u64 = 12
+const POWERS: [u64; 20] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000,
+    100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000]
+
+/// Which words a block has, for the notes that say so. `scratch` saves making a new list for every word.
+pub struct Noted { pub hashes: Vec<u64> = [], pub scratch: Vec<u8> = [] }
+
+pub fn Noted.add(mut n: Noted, word: [u8]) {
+    if is_noted(word) { n.hashes.push(word_hash(word, mut n.scratch)) }
+    // 1234567.0 is also found as 1234567.
+    let last = word.len()
+    if last < 8 || word[last - 1] != '0' { return }
+    while last > 0 && word[last - 1] == '0' { last -= 1 }
+    if last > 0 && last < word.len() && word[last - 1] == '.' && is_noted(word[..last - 1]) { n.hashes.push(word_hash(word[..last - 1], mut n.scratch)) }
+}
+
+/// The parts of a UUID are words too.
+pub fn Noted.add_uuid(mut n: Noted, word: [u8]) {
+    n.add(word[0..8])
+    n.add(word[24..36])
+    for (a, b) in [(9u64, 13u64), (14, 18), (19, 23)] { n.add(word[a..b]) }
+}
+
+/// Things that are made once and used for every stream.
+pub struct StreamTools {
+    pub pools: Vec<Pool> = []
+    pub noted: Noted = Noted {}
+    priv table: Vec<u16> = []
+    priv codes: Vec<u8> = []
+    priv few: Words = Words {}
+    priv raw: Vec<u8> = []
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Writes the words of one hole in the form that fits.
+@overflow(wrap)
+pub fn push_stream(mut out: Vec<u8>, w: Words, uuids: bool, mut t: StreamTools) {
+    let n = w.len()
+    let first = w.at(0)
+    let same = true
+    for i in 1..n {
+        if !std.bytes.eq(w.at(i), first) {
+            same = false
+            break
+        }
+    }
+    if same {
+        out.push(SAME)
+        push_len(mut out, first.len())
+        out.push_bytes(first)
+        if uuids { t.noted.add_uuid(first) } else { t.noted.add(first) }
+        return
+    }
+    if uuids {
+        push_pooled(mut out, w, STYLE_UUID, 32, mut t)
+        return
+    }
+    // What kinds of characters there are: digits, a to f, A to F, or others.
+    let seen: u8 = 0
+    for c in w.bytes { seen = seen | (if is_digit(c) { 1 } else if c >= 'a' && c <= 'f' { 2 } else if c >= 'A' && c <= 'F' { 4 } else { 8 }) }
+    let short = w.bytes.len() <= n * 3
+    if !(seen == 1 && short) && push_few(mut out, w, mut t) { return }
+    if push_shape(mut out, w, mut t) { return }
+    let len = first.len()
+    let level = w.bytes.len() == len * n
+    if level { for i in 0..n { if w.ends[i].to_u64() != (i + 1) * len { level = false } } }
+    if level && len <= 128 && (seen & 12 == 0 || seen & 10 == 0) {
+        let style = if seen & 4 != 0 { STYLE_HEX_UP } else { STYLE_HEX }
+        if len > 8 {
+            push_pooled(mut out, w, style, len, mut t)
+            return
+        }
+        out.push(HEX)
+        out.push(style)
+        out.push(len.to_u8())
+        for i in 0..n {
+            t.noted.add(w.at(i))
+            push_hex_bytes(mut out, w.at(i))
+        }
+        return
+    }
+    if push_fraction(mut out, w, mut t) { return }
+    if w.bytes.len() >= n * 6 {
+        push_pooled(mut out, w, STYLE_TEXT, 0, mut t)
+        return
+    }
+    out.push(TEXT)
+    push_words(mut out, w)
+    for i in 0..n { t.noted.add(w.at(i)) }
+}
+
+/// Lengths and text of words.
+@overflow(wrap)
+pub fn push_words(mut out: Vec<u8>, w: Words) {
+    let lens: Vec<u64> = Vec.with_capacity(w.len())
+    let last: u32 = 0
+    for e in w.ends {
+        lens.push((e - last).to_u64())
+        last = e
+    }
+    push_numbers(mut out, lens)
+    out.push_bytes(w.bytes)
+}
+
+@inline
+priv fn hex_value(c: u8) -> u8 { if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 } }
+
+/// Two hexadecimal digits in a byte. With an odd number of them, the last one is half empty.
+@overflow(wrap)
+priv fn push_hex_bytes(mut out: Vec<u8>, word: [u8]) {
+    let half: u8 = 0
+    let have = false
+    for c in word {
+        if c == '-' { continue }
+        if have { out.push(half << 4 | hex_value(c)) } else { half = hex_value(c) }
+        have = !have
+    }
+    if have { out.push(half << 4) }
+}
+
+@overflow(wrap)
+priv fn push_pooled(mut out: Vec<u8>, w: Words, style: u8, digits: u64, mut t: StreamTools) {
+    let p = pool_for(mut t.pools, style, digits)
+    let codes: Vec<u64> = Vec.with_capacity(w.len())
+    for i in 0..w.len() {
+        let word = w.at(i)
+        let before = t.pools[p].words.len()
+        let code = if t.pools[p].style == STYLE_TEXT { t.pools[p].words.intern(word) } else {
+            t.raw.clear()
+            push_hex_bytes(mut t.raw, word)
+            t.pools[p].words.intern(t.raw)
+        }
+        if t.pools[p].words.len() > before { if style == STYLE_UUID { t.noted.add_uuid(word) } else { t.noted.add(word) } }
+        codes.push(code.to_u64())
+    }
+    out.push(POOLED)
+    out.push(p.to_u8())
+    push_numbers(mut out, codes)
+}
+
+/// If there are few different words: those, and one byte for each line.
+@overflow(wrap)
+priv fn push_few(mut out: Vec<u8>, w: Words, mut t: StreamTools) -> bool {
+    let n = w.len()
+    if t.table.len() == 0 { t.table = Vec.filled(1024, 0) } else { std.slice.fill(mut t.table, 0) }
+    t.few.clear()
+    t.codes.clear()
+    let most = std.num.min(n / 4, 256)
+    for i in 0..n {
+        let word = w.at(i)
+        let at = std.hash.wyhash(word, 7) & 1023
+        while t.table[at] != 0 && !std.bytes.eq(t.few.at(t.table[at].to_u64() - 1), word) { at = (at + 1) & 1023 }
+        if t.table[at] == 0 {
+            if t.few.len() >= most { return false }
+            t.few.push(word)
+            t.table[at] = t.few.len().to_u16()
+        }
+        t.codes.push((t.table[at] - 1).to_u8())
+    }
+    out.push(FEW)
+    out.push((t.few.len() - 1).to_u8())
+    for i in 0..t.few.len() {
+        push_len(mut out, t.few.at(i).len())
+        out.push_bytes(t.few.at(i))
+        t.noted.add(t.few.at(i))
+    }
+    out.push_bytes(t.codes)
+    true
+}
+
+/// If the words only differ in their numbers: what stands between them, and each number in a list of its own.
+@overflow(wrap)
+priv fn push_shape(mut out: Vec<u8>, w: Words, mut t: StreamTools) -> bool {
+    let n = w.len()
+    let first = w.at(0)
+    // The first word says how the others should look.
+    let fixed: Words = Words {}
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < first.len() {
+        if !is_digit(first[at]) {
+            at += 1
+            continue
+        }
+        fixed.push(first[from..at])
+        while at < first.len() && is_digit(first[at]) { at += 1 }
+        from = at
+    }
+    fixed.push(first[from..])
+    let parts = fixed.len() - 1
+    if parts == 0 || parts > MOST_PARTS { return false }
+    let numbers: Vec<Vec<u64>> = []
+    let least: Vec<u64> = Vec.filled(parts, 99)
+    let longest: Vec<u64> = Vec.filled(parts, 0)
+    let zeros: Vec<bool> = Vec.filled(parts, false)
+    for _ in 0..parts { numbers.push(Vec.with_capacity(n)) }
+    for i in 0..n {
+        let word = w.at(i)
+        let at: u64 = 0
+        for k in 0..parts {
+            let piece = fixed.at(k)
+            if at + piece.len() > word.len() || !std.bytes.eq(word[at..at + piece.len()], piece) { return false }
+            at += piece.len()
+            let start = at
+            let x: u64 = 0
+            while at < word.len() && is_digit(word[at]) {
+                x = x * 10 + (word[at] - '0').to_u64()
+                at += 1
+            }
+            let len = at - start
+            if len == 0 || len > 19 { return false }
+            if len > 1 && word[start] == '0' { zeros[k] = true }
+            least[k] = std.num.min(least[k], len)
+            longest[k] = std.num.max(longest[k], len)
+            numbers[k].push(x)
+        }
+        if !std.bytes.eq(word[at..], fixed.at(parts)) { return false }
+    }
+    // Zeros in front are only right if all numbers have the same length.
+    for k in 0..parts { if zeros[k] && least[k] != longest[k] { return false } }
+    out.push(SHAPE)
+    out.push(parts.to_u8())
+    for k in 0..=parts {
+        push_len(mut out, fixed.at(k).len())
+        out.push_bytes(fixed.at(k))
+    }
+    for k in 0..parts {
+        out.push(if zeros[k] { longest[k].to_u8() } else { 0 })
+        let cost = cost_of(numbers[k])
+        if cost.plain > 32 && cost.steps > 24 {
+            let p = pool_for(mut t.pools, STYLE_NUMBER, 0)
+            let codes: Vec<u64> = Vec.with_capacity(n)
+            for x in numbers[k] {
+                t.raw.clear()
+                t.raw.push_u64_le(x)
+                codes.push(t.pools[p].words.intern(t.raw).to_u64())
+            }
+            out.push(p.to_u8() + 1)
+            push_numbers(mut out, codes)
+        } else {
+            out.push(0)
+            push_numbers(mut out, numbers[k])
+        }
+    }
+    let last: [u8] = []
+    for i in 0..n {
+        let word = w.at(i)
+        if !std.bytes.eq(word, last) { t.noted.add(word) }
+        last = word
+    }
+    true
+}
+
+/// If all words are numbers with a point, with the same after them: those numbers without the point.
+@overflow(wrap)
+priv fn push_fraction(mut out: Vec<u8>, w: Words, mut t: StreamTools) -> bool {
+    let n = w.len()
+    let end = w.at(0).len()
+    while end > 0 && !is_digit(w.at(0)[end - 1]) { end -= 1 }
+    let tail = w.at(0)[end..]
+    let whole: Vec<u64> = Vec.with_capacity(n)
+    let part: Vec<u64> = Vec.with_capacity(n)
+    let places: Vec<u64> = Vec.with_capacity(n)
+    let scale: u64 = 0
+    let most: u64 = 0
+    for i in 0..n {
+        let word = w.at(i)
+        if word.len() <= tail.len() || !std.bytes.eq(word[word.len() - tail.len()..], tail) { return false }
+        let number = word[..word.len() - tail.len()]
+        let at: u64 = 0
+        let x: u64 = 0
+        while at < number.len() && is_digit(number[at]) {
+            x = x * 10 + (number[at] - '0').to_u64()
+            at += 1
+        }
+        if at == 0 || at > 1 && number[0] == '0' { return false }
+        most = std.num.max(most, at)
+        let y: u64 = 0
+        let from = at
+        if at < number.len() {
+            if number[at] != '.' || at + 1 == number.len() || number[number.len() - 1] == '0' { return false }
+            from += 1
+            for c in number[from..] {
+                if !is_digit(c) { return false }
+                y = y * 10 + (c - '0').to_u64()
+            }
+        }
+        scale = std.num.max(scale, number.len() - from)
+        whole.push(x)
+        part.push(y)
+        places.push(number.len() - from)
+        if most + scale > 18 { return false }
+    }
+    for i in 0..n { whole[i] = whole[i] * POWERS[scale] + part[i] * POWERS[scale - places[i]] }
+    out.push(FRACTION)
+    out.push(scale.to_u8())
+    push_len(mut out, tail.len())
+    out.push_bytes(tail)
+    push_numbers(mut out, whole)
+    for i in 0..n { t.noted.add(w.at(i)) }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Reading
+
+pub struct Part {
+    /// Digits of each number, with zeros in front, or 0 for as many as it needs.
+    pub width: u64
+    /// The numbers are places in this pool, plus one. 0 if they are just numbers.
+    pub pool: u64
+    pub numbers: Vec<u64>
+}
+
+pub struct Stream {
+    pub kind: u8 = SAME
+    pub n: u64 = 0
+    /// The words of `SAME`, `FEW` and `TEXT`, what stands between the numbers of a `SHAPE`, and after a `FRACTION`.
+    pub words: Words = Words {}
+    pub codes: Vec<u8> = []
+    pub parts: Vec<Part> = []
+    pub style: u8 = 0
+    /// Digits of `HEX`, and digits after the point of a `FRACTION`.
+    pub digits: u64 = 0
+    pub pool: u64 = 0
+}
+
+/// Reads words with their lengths in front.
+priv fn read_listed(b: [u8], mut at: u64, n: u64) -> Words {
+    let out = Words {}
+    for _ in 0..n {
+        let len = read_len(b, mut at)
+        out.push(b[at..at + len])
+        at += len
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn read_words(b: [u8], mut at: u64, n: u64) -> Words {
+    let lens = read_numbers(b, mut at, n)
+    let ends: Vec<u32> = Vec.with_capacity(n)
+    let end: u64 = 0
+    for len in lens {
+        end += len
+        ends.push(end.to_u32())
+    }
+    let bytes = b[at..at + end].to_vec()
+    at += end
+    Words { bytes, ends }
+}
+
+pub fn read_stream(b: [u8], n: u64) -> Stream {
+    let s = Stream { kind: b[0], n }
+    let at: u64 = 1
+    if s.kind == SAME {
+        s.words = read_listed(b, mut at, 1)
+    } else if s.kind == FEW {
+        at = 2
+        s.words = read_listed(b, mut at, b[1].to_u64() + 1)
+        s.codes = b[at..at + n].to_vec()
+    } else if s.kind == SHAPE {
+        at = 2
+        let parts = b[1].to_u64()
+        s.words = read_listed(b, mut at, parts + 1)
+        for _ in 0..parts {
+            let width = b[at].to_u64()
+            let pool = b[at + 1].to_u64()
+            at += 2
+            s.parts.push(Part { width, pool, numbers: read_numbers(b, mut at, n) })
+        }
+    } else if s.kind == HEX {
+        s.style = b[1]
+        s.digits = b[2].to_u64()
+        s.words.bytes = b[3..].to_vec()
+    } else if s.kind == FRACTION {
+        s.digits = b[1].to_u64()
+        at = 2
+        s.words = read_listed(b, mut at, 1)
+        s.parts.push(Part { width: 0, pool: 0, numbers: read_numbers(b, mut at, n) })
+    } else if s.kind == TEXT {
+        s.words = read_words(b, mut at, n)
+    } else {
+        s.pool = b[1].to_u64()
+        at = 2
+        s.parts.push(Part { width: 0, pool: 0, numbers: read_numbers(b, mut at, n) })
+    }
+    s
+}
+
+const HEX_LOW: [u8; 16] = b"0123456789abcdef"
+const HEX_HIGH: [u8; 16] = b"0123456789ABCDEF"
+
+@overflow(wrap)
+priv fn push_hex_text(mut out: std.bytes.Bytes, b: [u8], digits: u64, style: u8) {
+    for i in 0..digits {
+        if style == STYLE_UUID && (i == 8 || i == 12 || i == 16 || i == 20) { out.push_byte('-') }
+        let x = (if i & 1 == 0 { b[i >> 1] >> 4 } else { b[i >> 1] & 15 }).to_u64()
+        out.push_byte(if style == STYLE_HEX_UP { HEX_HIGH[x] } else { HEX_LOW[x] })
+    }
+}
+
+/// Writes a word of a pool.
+pub fn Pool.push_word(p: Pool, code: u64, mut out: std.bytes.Bytes) {
+    let b = p.words.entry(code)
+    if p.style == STYLE_TEXT { out.push_bytes(b) } else if p.style == STYLE_NUMBER { out.push_u64(std.bytes.load_u64_le(b, 0)) } else { push_hex_text(mut out, b, p.digits, p.style) }
+}
+
+@overflow(wrap)
+priv fn push_padded(mut out: std.bytes.Bytes, x: u64, width: u64) {
+    let len: u64 = 1
+    while len < 20 && x >= POWERS[len] { len += 1 }
+    for _ in len..std.num.max(width, len) { out.push_byte('0') }
+    out.push_u64(x)
+}
+
+/// The number in a part of a word.
+@inline
+priv fn Part.value(p: Part, k: u64, pools: Vec<Pool>) -> u64 {
+    if p.pool == 0 { p.numbers[k] } else { std.bytes.load_u64_le(pools[p.pool - 1].words.entry(p.numbers[k]), 0) }
+}
+
+/// Writes the word of one line.
+@overflow(wrap)
+pub fn Stream.push_word(s: Stream, k: u64, pools: Vec<Pool>, mut out: std.bytes.Bytes) {
+    if s.kind == SAME {
+        out.push_bytes(s.words.bytes)
+    } else if s.kind == FEW {
+        out.push_bytes(s.words.at(s.codes[k].to_u64()))
+    } else if s.kind == SHAPE {
+        for i in 0..s.parts.len() {
+            out.push_bytes(s.words.at(i))
+            push_padded(mut out, s.parts[i].value(k, pools), s.parts[i].width)
+        }
+        out.push_bytes(s.words.at(s.parts.len()))
+    } else if s.kind == HEX {
+        let width = (s.digits + 1) / 2
+        push_hex_text(mut out, s.words.bytes.view_range(k * width, k * width + width), s.digits, s.style)
+    } else if s.kind == FRACTION {
+        let x = s.parts[0].numbers[k]
+        out.push_u64(x / POWERS[s.digits])
+        let y = x % POWERS[s.digits]
+        if y > 0 {
+            let digits = s.digits
+            while y % 10 == 0 {
+                y = y / 10
+                digits -= 1
+            }
+            out.push_byte('.')
+            push_padded(mut out, y, digits)
+        }
+        out.push_bytes(s.words.bytes)
+    } else if s.kind == TEXT {
+        out.push_bytes(s.words.at(k))
+    } else {
+        pools[s.pool].push_word(s.parts[0].numbers[k], mut out)
+    }
+}
+
+/// Whether its words are in a pool.
+pub fn Stream.needs_pool(s: Stream) -> bool {
+    if s.kind == POOLED { return true }
+    for p in s.parts { if p.pool > 0 { return true } }
+    false
+}
+
+/// The number that the word of a line is, if all words are plain numbers. `None` means: look at the text.
+@inline
+pub fn Stream.is_number(s: Stream) -> bool {
+    s.kind == SHAPE && s.parts.len() == 1 && s.words.bytes.len() == 0 && s.parts[0].width == 0 || s.kind == FRACTION && s.words.bytes.len() == 0
+}
+
+@inline
+pub fn Stream.number(s: Stream, k: u64, pools: Vec<Pool>) -> f64 {
+    if s.kind == FRACTION { s.parts[0].numbers[k].to_f64() / POWERS[s.digits].to_f64() } else { s.parts[0].value(k, pools).to_f64() }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Finding a word
+
+/// Whether two texts are the same, if large and small letters are.
+@overflow(wrap)
+pub fn same_letters(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x != y && (x | 32 != y | 32 || (x | 32) < 'a' || (x | 32) > 'z') { return false }
+    }
+    true
+}
+
+@inline
+priv fn equal(a: [u8], b: [u8], loose: bool) -> bool { if loose { same_letters(a, b) } else { std.bytes.eq(a, b) } }
+
+/// The code of a word in a pool, or 0. With `loose`, large and small letters are the same, so there can be more.
+priv fn Pool.codes_of(p: Pool, word: [u8], loose: bool, mut out: Vec<u64>) {
+    if p.style == STYLE_TEXT {
+        for code in 1..=p.words.len() { if equal(p.words.entry(code), word, loose) { out.push(code) } }
+        return
+    }
+    let raw: Vec<u8> = []
+    if p.style == STYLE_NUMBER {
+        // Only called for plain numbers.
+        let x: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(word))
+        raw.push_u64_le(x ?? return)
+    } else {
+        let digits: u64 = 0
+        for i in 0..word.len() {
+            let c = word[i]
+            if p.style == STYLE_UUID && (i == 8 || i == 13 || i == 18 || i == 23) {
+                if c != '-' { return }
+                continue
+            }
+            let low = c >= 'a' && c <= 'f'
+            let high = c >= 'A' && c <= 'F'
+            if !is_digit(c) && !low && !high || !loose && (if p.style == STYLE_HEX_UP { low } else { high }) { return }
+            digits += 1
+        }
+        if digits != p.digits { return }
+        push_hex_bytes(mut raw, word)
+    }
+    let width = raw.len()
+    for code in 1..=p.words.len() { if std.bytes.eq(p.words.bytes.view_range((code - 1) * width, code * width), raw) { out.push(code) } }
+}
+
+/// Marks the lines whose word is this one. Returns whether there are any.
+@overflow(wrap)
+pub fn Stream.find(s: Stream, word: [u8], loose: bool, pools: Vec<Pool>, mut hits: Bits) -> bool {
+    let any = false
+    if s.kind == SAME {
+        if !equal(s.words.bytes, word, loose) { return false }
+        hits.fill(s.n)
+        return true
+    }
+    if s.kind == FEW {
+        let good: [bool; 256] = [false; 256]
+        for i in 0..s.words.len() {
+            if equal(s.words.at(i), word, loose) {
+                good[i] = true
+                any = true
+            }
+        }
+        if any { for k in 0..s.n { if good[s.codes[k].to_u64()] { hits.set(k) } } }
+        return any
+    }
+    if s.kind == SHAPE {
+        // Take the numbers out of the word, in the same way.
+        let at: u64 = 0
+        let want: Vec<u64> = []
+        for i in 0..s.parts.len() {
+            let piece = s.words.at(i)
+            if at + piece.len() > word.len() || !equal(word[at..at + piece.len()], piece, loose) { return false }
+            at += piece.len()
+            let start = at
+            let x: u64 = 0
+            while at < word.len() && is_digit(word[at]) && at - start < 20 {
+                x = x * 10 + (word[at] - '0').to_u64()
+                at += 1
+            }
+            let len = at - start
+            if len == 0 || len > 19 || (if s.parts[i].width > 0 { len != s.parts[i].width } else { len > 1 && word[start] == '0' }) { return false }
+            if s.parts[i].pool > 0 {
+                let codes: Vec<u64> = []
+                pools[s.parts[i].pool - 1].codes_of("$x", false, mut codes)
+                if codes.len() == 0 { return false }
+                x = codes[0]
+            }
+            want.push(x)
+        }
+        if !equal(word[at..], s.words.at(s.parts.len()), loose) { return false }
+        let x = want[0]
+        let xs = s.parts[0].numbers.view_of()
+        for k in 0..s.n {
+            if xs[k] != x { continue }
+            let all = true
+            for i in 1..want.len() { if s.parts[i].numbers[k] != want[i] { all = false } }
+            if all {
+                hits.set(k)
+                any = true
+            }
+        }
+        return any
+    }
+    if s.kind == POOLED {
+        let codes: Vec<u64> = []
+        pools[s.pool].codes_of(word, loose, mut codes)
+        for code in codes {
+            let xs = s.parts[0].numbers.view_of()
+            for k in 0..s.n {
+                if xs[k] == code {
+                    hits.set(k)
+                    any = true
+                }
+            }
+        }
+        return any
+    }
+    // The others are short, or rare. Write each word out, and compare.
+    s.test(pools, mut hits, { x => equal(x, word, loose) })
+}
+
+/// Marks the lines whose word passes a test.
+@overflow(wrap)
+pub fn Stream.test(s: Stream, pools: Vec<Pool>, mut hits: Bits, good: [u8] -> bool from { good }) -> bool {
+    let any = false
+    if s.kind == SAME {
+        if !good(s.words.bytes) { return false }
+        hits.fill(s.n)
+        return true
+    }
+    if s.kind == FEW {
+        let table: [bool; 256] = [false; 256]
+        for i in 0..s.words.len() {
+            table[i] = good(s.words.at(i))
+            any = any || table[i]
+        }
+        if any { for k in 0..s.n { if table[s.codes[k].to_u64()] { hits.set(k) } } }
+        return any
+    }
+    let out = std.bytes.Bytes.new()
+    for k in 0..s.n {
+        out.clear()
+        s.push_word(k, pools, mut out)
+        if good(out) {
+            hits.set(k)
+            any = true
+        }
+    }
+    any
+}
+
+priv fn stream_test(words: [str]) -> (u8, u64) {
+    let w = Words {}
+    for x in words { w.push(x) }
+    let t = StreamTools {}
+    let out: Vec<u8> = []
+    push_stream(mut out, w, uuid_at(words[0], 0), mut t)
+    let s = read_stream(out, words.len())
+    let back = std.bytes.Bytes.new()
+    for i in 0..words.len() {
+        back.clear()
+        s.push_word(i, t.pools, mut back)
+        if (back.to_str() ?? "") != words[i] { return (99, i) }
+        let hits = Bits.new(words.len())
+        if !s.find(words[i], false, t.pools, mut hits) || !hits.get(i) { return (98, i) }
+        for k in 0..words.len() { if hits.get(k) != (words[k] == words[i]) { return (97, k) } }
+    }
+    let none = Bits.new(words.len())
+    if s.find("5nothing", true, t.pools, mut none) || none.count() > 0 { return (96, 0) }
+    (s.kind, out.len())
+}
+
+test "every kind of word comes back, and can be found" {
+    assert stream_test(["a1", "a1", "a1"]).0 == SAME
+    let few: Vec<str> = [if i % 3 == 0 { "x1y" } else { "10.0.0.${i % 5}" } for i in 0..100u64]
+    assert stream_test(few).0 == FEW
+    assert stream_test(["${i * 7}" for i in 0..100u64]) .0 == SHAPE
+    assert stream_test(["10.0.${i}.${i * 2}" for i in 0..100u64]).0 == SHAPE
+    assert stream_test(["part0${1000 + i}" for i in 0..100u64]).0 == SHAPE
+    assert stream_test(["8${10_000_000_000_000_000 + std.hash.mix64(i) % 9_999_999_999_999_999}" for i in 0..100u64]).0 == SHAPE
+    assert stream_test(["${i}.${i % 7 + 1}ms" for i in 0..100u64]).0 == SHAPE
+    assert stream_test([if i % 2 == 0 { "${i}.5ms" } else { "${i}ms" } for i in 0..100u64]).0 == FRACTION
+    assert stream_test([if i % 2 == 0 { "${i}.0${i + 1}5" } else { "$i" } for i in 0..100u64]).0 == FRACTION
+    assert stream_test([std.enc.hex_str(std.hash.blake3("$i"))[..8].clone() for i in 0..100u64]).0 == HEX
+    assert stream_test([std.enc.hex_str(std.hash.blake3("$i"))[..7].clone() for i in 0..100u64]).0 == HEX
+    assert stream_test([std.enc.hex_str(std.hash.blake3("$i"))[..32].clone() for i in 0..100u64]).0 == POOLED
+    assert stream_test(["01a2c93b-9888-731f-8b27-3bb52b45${1000 + i}" for i in 0..100u64]).0 == POOLED
+    assert stream_test(["user${i}name${std.hash.mix64(i) % 1000}${if i % 9 == 0 { "x" } else { "" }}" for i in 0..100u64]).0 == POOLED
+    assert stream_test(["${i}${if i % 2 == 0 { "x" } else { "yz" }}" for i in 0..100u64]).0 == TEXT
+    assert stream_test(["007", "7", "07"]).0 == TEXT
+    assert stream_test(["99999999999999999999${i}" for i in 0..50u64]).0 == POOLED
+}
+
+test "the same id in two holes is kept once" {
+    let t = StreamTools {}
+    let w = Words {}
+    for i in 0..50u64 { w.push(std.enc.hex_str(std.hash.blake3("$i"))[..32]) }
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    push_stream(mut a, w, false, mut t)
+    push_stream(mut b, w, false, mut t)
+    assert t.pools.len() == 1 && t.pools[0].words.len() == 50 && t.pools[0].width() == 16
+    assert t.noted.hashes.len() == 50 && b.len() < 80
+}

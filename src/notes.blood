@@ -1,0 +1,76 @@
+/// Which words a block has, noted so shortly that a question can skip the block without opening it. Every word sets eight
+/// bits somewhere in 32 bytes, and only those 32 bytes have to be read to see whether a word can be there. The notes
+/// never miss a word. About once in a hundred times they say yes to a word that isn't there.
+namespace bloodsaw
+
+/// Bytes that belong together.
+pub const BUCKET: u64 = 32
+/// Bits for each word.
+const EACH: u64 = 10
+
+const SALTS: [u32; 8] = [0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31]
+
+/// In which bucket the bits of a word are.
+@inline
+@overflow(wrap)
+pub fn bucket_of(hash: u64, buckets: u64) -> u64 { (hash >> 32) * buckets >> 32 }
+
+/// About how many different words there are.
+@overflow(wrap)
+priv fn count_different(hashes: Vec<u64>) -> u64 {
+    let size: u64 = 1024
+    while size < hashes.len() { size = size * 2 }
+    let seen: Vec<u64> = Vec.filled(size / 64, 0)
+    for h in hashes {
+        let i = h & size - 1
+        seen[i >> 6] = seen[i >> 6] | 1u64 << (i & 63)
+    }
+    let empty: u64 = 0
+    for w in seen { empty += 64 - w.popcount() }
+    if empty == 0 { return hashes.len() }
+    let guess = size.to_f64() * (size.to_f64() / empty.to_f64()).ln()
+    std.num.min(guess.to_u64() + 1, hashes.len())
+}
+
+/// Adds the notes to a block, and returns how many buckets there are.
+@overflow(wrap)
+pub fn push_notes(mut out: Vec<u8>, hashes: Vec<u64>) -> u64 {
+    if hashes.len() == 0 { return 0 }
+    let buckets = count_different(hashes) * EACH / (BUCKET * 8) + 1
+    let words: Vec<u32> = Vec.filled(buckets * 8, 0)
+    for h in hashes {
+        let b = bucket_of(h, buckets) * 8
+        let low = h.to_u32()
+        for k in 0..8u64 { words[b + k] = words[b + k] | 1u32 << (low * SALTS[k] >> 27) }
+    }
+    out.reserve(words.len() * 4)
+    for w in words { out.push_u32_le(w) }
+    buckets
+}
+
+/// Whether a word can be in the block whose bucket this is.
+@overflow(wrap)
+pub fn is_in(bucket: [u8], hash: u64) -> bool {
+    let low = hash.to_u32()
+    for k in 0..8u64 { if std.bytes.load_u32_le(bucket, k * 4) >> (low * SALTS[k] >> 27) & 1 == 0 { return false } }
+    true
+}
+
+test "the notes know every word, and few others" {
+    let hashes: Vec<u64> = [std.hash.mix64(i / 3 + 1) for i in 0..30_000u64]
+    let out: Vec<u8> = []
+    let buckets = push_notes(mut out, hashes)
+    assert out.len() == buckets * BUCKET && buckets > 370 && buckets < 420
+    let missed: u64 = 0
+    let wrong: u64 = 0
+    for i in 0..10_000u64 {
+        let h = std.hash.mix64(i + 1)
+        let b = bucket_of(h, buckets) * BUCKET
+        if !is_in(out.view_range(b, b + BUCKET), h) { missed += 1 }
+        let other = std.hash.mix64(i + 1_000_000)
+        let c = bucket_of(other, buckets) * BUCKET
+        if is_in(out.view_range(c, c + BUCKET), other) { wrong += 1 }
+    }
+    assert missed == 0
+    assert wrong < 250
+}

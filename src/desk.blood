@@ -1,0 +1,126 @@
+/// What the owner decided: the keys, the saved searches and the alerts. It is one small JSON file.
+namespace bloodsaw
+
+/// Calls a webhook when more than so many lines fit a search in so many minutes.
+@derive(std.Json, Eq)
+pub struct Alert {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub query: str = ""
+    pub more_than: u64 = 0
+    pub minutes: u64 = 5
+    pub webhook: str = ""
+    pub paused: bool = false
+    /// Since when it is going off, in milliseconds since 1970, or 0.
+    pub since: i64 = 0
+    /// What still has to be told, because the webhook didn't answer: `alert`, `recovered` or nothing.
+    pub untold: str = ""
+    /// Why the last call failed, or nothing.
+    pub trouble: str = ""
+}
+
+/// A search that somebody wants to have at hand.
+@derive(std.Json, Eq)
+pub struct View { pub name: str, pub query: str }
+
+@derive(std.Json, Eq)
+pub struct Settings {
+    /// Opens the page, the API and the tools for agents.
+    pub key: str = ""
+    /// What a sender has to have as its API key. With nothing here, senders need no key.
+    pub send_key: str = ""
+    pub alerts: Vec<Alert> = []
+    pub last_alert: u64 = 0
+    pub views: Vec<View> = []
+}
+
+pub shareable service Desk {
+    fn read() -> Settings
+    /// Saves other settings, unless somebody changed `was` in the meantime.
+    fn swap(was: Settings, s: Settings) -> bool fails { std.sys.IoError }
+}
+
+/// Changes the settings. If somebody else was faster, `f` gets what they made of it, so nothing gets lost.
+pub fn change_desk<R>(f: (mut Settings) -> R) -> R needs { Desk } fails { std.sys.IoError } {
+    loop {
+        let was = Desk.read()
+        let s = was.clone()
+        let r = f(mut s)
+        if s == was || Desk.swap(was, s)? { return r }
+    }
+}
+
+/// Adds an alert, and gives it a number that no other one has or had.
+pub fn Settings.add_alert(mut s: Settings, a: Alert) -> u64 {
+    s.last_alert += 1
+    let mine = a.clone()
+    mine.id = s.last_alert
+    s.alerts.push(move mine)
+    s.last_alert
+}
+
+/// A random name with this many letters and digits.
+pub fn random_name(n: u64) -> str needs { std.sys.Random } {
+    let letters: [u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789"
+    let out = std.bytes.Bytes.with_capacity(n)
+    for b in std.sys.Random.bytes(n) ?? [] { out.push_byte(letters[(b & 31).to_u64()]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn read_settings(dir: str) -> Settings needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/settings.json"
+    if !std.sys.Fs.exists(path)? { return Settings {} }
+    std.json.decode<Settings>(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) ?? fail std.sys.IoError { path, kind: .Invalid }
+}
+
+priv fn open_desk(dir: str) -> Shared<Mutex<Settings>> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let s = read_settings(dir)?
+    if s.key.len() == 0 {
+        s.key = "key_${random_name(32)}"
+        save_settings(dir, s)?
+    }
+    std.sync.Shared.new_mutex<Settings>(move s)
+}
+
+priv fn save_settings(dir: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$dir/settings.json", std.json.format_pretty(std.json.encode(s)) ?? "")?
+}
+
+pub layer Desk.Disk(move dir: str): Desk needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let settings: Shared<Mutex<Settings>> = open_desk(dir)?
+
+    fn read() -> Settings { std.sync.Shared.with_mutex(settings, { s => s.clone() }) }
+    fn swap(was: Settings, s: Settings) -> bool fails { std.sys.IoError } {
+        let done = std.sync.Shared.with_mutex(settings, { mut now =>
+            let r: Result<bool, std.sys.IoError> = try {
+                let mine = now == was
+                if mine { save_settings(dir, s)? }
+                mine
+            }
+            if r == .Ok(true) { now = s.clone() }
+            r
+        })
+        done?
+    }
+}
+
+test "the desk remembers, and makes a key the first time" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/d")?
+        let key = ""
+        provide { Desk.Disk("/d") } {
+            let s = Desk.read()
+            assert s.key.starts_with("key_") && s.key.len() == 36
+            key = s.key.clone()
+            assert change_desk({ mut s => s.add_alert(Alert { name: "a", query: "status:error", more_than: 5 }) })? == 1
+            // Somebody else was faster, so this doesn't count.
+            assert !Desk.swap(Settings {}, s)? && Desk.read().alerts.len() == 1
+        }
+        provide { Desk.Disk("/d") } {
+            let s = Desk.read()
+            assert s.key == key && s.alerts[0].name == "a" && s.alerts[0].id == 1
+            change_desk({ mut s => s.alerts = [] })?
+            assert change_desk({ mut s => s.add_alert(Alert { name: "b" }) })? == 2
+        }
+    }
+}

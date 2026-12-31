@@ -1,0 +1,281 @@
+/// The newest lines, in memory and in columns. When a table is full it becomes a block in a file.
+namespace bloodsaw
+
+/// A table with this many lines is full.
+pub const FULL_ROWS: u64 = 60_000
+/// It never has more, so the number of a value always fits in 16 bits.
+pub const MAX_ROWS: u64 = 65_535
+/// A table with this many columns, or bytes of text, is closed early, to keep memory small.
+const FULL_COLUMNS: u64 = 1_500
+const FULL_BYTES: u64 = 48_000_000
+/// Names that one line can add. The rest of it stays together as JSON.
+pub const MAX_COLUMNS: u64 = 4_000
+/// A column with more different values than this, and few that come back, is split in patterns and words.
+const MANY_VALUES: u64 = 2_048
+
+// Columns that every table has, in this order. Attributes have an @ in front of their name, and tags have none.
+pub const COL_MESSAGE: u64 = 0
+pub const COL_STATUS: u64 = 1
+pub const COL_SERVICE: u64 = 2
+pub const COL_SOURCE: u64 = 3
+pub const COL_HOST: u64 = 4
+pub const FIXED_COLUMNS: [str; 5] = ["message", "status", "service", "source", "host"]
+
+pub struct Column {
+    /// `message`, `env` for a tag, `@http.status_code` for an attribute.
+    pub key: str
+    /// The different values. Each begins with a byte that says what it is. In a split column they are patterns.
+    pub dict: Dict = Dict {}
+    /// The number of each line's value, 0 for none. Lines past the end have none.
+    pub codes: Vec<u16> = []
+    pub split: bool = false
+    pub role: Role = .Keep
+    /// What stood in the holes of each line's pattern: words with their lengths in front.
+    pub vars: Vec<u8> = []
+    /// Where those of each line begin.
+    pub vars_at: Vec<u32> = []
+    priv last: u16 = 0
+    /// The column that came after this one in the line before.
+    priv next: u32 = 0
+    /// How many lines have each value. A table in memory counts them when somebody asks.
+    pub counts: Vec<u32> = []
+    // The rest is only for a block from a file.
+    pub file: Filed = Filed {}
+    /// For each pattern the first of its streams, counted from 1. With 0 its words are in `vars`.
+    pub first: Vec<u32> = []
+    pub streams: Vec<Stream> = []
+    pub places: Vec<Place> = []
+    /// The how-manieth line with its pattern each line is.
+    pub ranks: Vec<u32> = []
+}
+
+pub struct Table {
+    /// How many lines the block has, if this is a block from a file. A table in memory has 0 here.
+    pub n: u64 = 0
+    pub opened: Opened = Opened {}
+    /// When each line was written, in nanoseconds since 1970.
+    pub ts: Vec<i64> = []
+    pub cols: Vec<Column> = []
+    /// Bytes of text that this holds.
+    pub size: u64 = 0
+    /// How long the lines were when they came in.
+    pub raw: u64 = 0
+    priv by_key: Map<str, u32> = Map.new()
+    priv entry: Vec<u8> = []
+}
+
+/// How a table was before a request, to go back to.
+pub struct Mark { rows: u64, size: u64, raw: u64, cols: Vec<(u32, bool, u64)> }
+
+pub fn Table.new() -> Table {
+    let t = Table {}
+    for key in FIXED_COLUMNS { let _ = t.add_column(key.clone()) }
+    t.cols[COL_MESSAGE].split = true
+    t
+}
+
+@inline
+pub fn Table.rows(t: Table) -> u64 { if t.n > 0 { t.n } else { t.ts.len() } }
+
+pub fn Table.is_full(t: Table) -> bool { t.ts.len() >= FULL_ROWS || t.cols.len() >= FULL_COLUMNS || t.size >= FULL_BYTES }
+
+priv fn Table.add_column(mut t: Table, move key: str) -> u64 {
+    let i = t.cols.len()
+    t.by_key.insert(key.clone(), i.to_u32())
+    let role = role_of(key)
+    t.cols.push(Column { key, role })
+    t.size += 64
+    i
+}
+
+pub fn Table.find(t: Table, key: str) -> Option<u64> {
+    let .Some(i) = t.by_key.lookup(key) else { return .None }
+    .Some(i.to_u64())
+}
+
+/// The column with this name. Lines of one kind name their fields in the same order, so the column after `prev` is
+/// nearly always the one that came after it last time.
+pub fn Table.column(mut t: Table, prev: u64, key: [u8]) -> u64 {
+    let guess = t.cols[prev].next.to_u64()
+    if guess > 0 && std.bytes.eq(t.cols[guess].key, key) { return guess }
+    let name = std.text.from_utf8_lossy(key)
+    let at = match t.by_key.lookup(name) {
+        .Some(i) => i.to_u64()
+        .None => t.add_column(move name)
+    }
+    t.cols[prev].next = at.to_u32()
+    at
+}
+
+/// Starts a line. Its fields follow with `put`.
+pub fn Table.begin(mut t: Table, ts: i64) { t.ts.push(ts) }
+
+/// Sets a field of the newest line.
+@overflow(wrap)
+pub fn Table.put(mut t: Table, col: u64, tag: u8, text: [u8]) {
+    let row = t.ts.len() - 1
+    let before = t.cols[col].dict.bytes.len() + t.cols[col].vars.len()
+    t.entry.clear()
+    t.entry.push(tag)
+    let start = t.cols[col].vars.len().to_u32()
+    if t.cols[col].split { let _ = split(text, mut t.entry, mut t.cols[col].vars) } else { t.entry.push_bytes(text) }
+    let last = t.cols[col].last
+    let code = if last != 0 && std.bytes.eq(t.cols[col].dict.entry(last.to_u64()), t.entry) { last } else { t.cols[col].dict.intern(t.entry).to_u16() }
+    t.cols[col].last = code
+    t.cols[col].set(row, code, start)
+    let after = t.cols[col].dict.bytes.len() + t.cols[col].vars.len()
+    if after > before { t.size += after - before + 8 }
+    if !t.cols[col].split && t.cols[col].dict.len() > MANY_VALUES && t.cols[col].dict.len() * 4 > row { t.cols[col].split_up() }
+}
+
+@overflow(wrap)
+priv fn Column.set(mut c: Column, row: u64, code: u16, start: u32) {
+    while c.codes.len() < row { c.codes.push(0) }
+    if c.codes.len() == row { c.codes.push(code) } else { c.codes[row] = code }
+    if !c.split { return }
+    while c.vars_at.len() < row { c.vars_at.push(start) }
+    if c.vars_at.len() == row { c.vars_at.push(start) } else { c.vars_at[row] = start }
+}
+
+/// Splits every value in its pattern and what changes.
+priv fn Column.split_up(mut c: Column) {
+    let old = std.mem.replace(mut c.dict, Dict {})
+    let entry: Vec<u8> = []
+    // Each value once: its pattern, and where its words are.
+    let words: Vec<u8> = []
+    let codes: Vec<u16> = []
+    let places: Vec<(u64, u64)> = []
+    for i in 1..=old.len() {
+        let value = old.entry(i)
+        let from = words.len()
+        entry.clear()
+        entry.push(value[0])
+        let _ = split(value[1..], mut entry, mut words)
+        codes.push(c.dict.intern(entry).to_u16())
+        places.push((from, words.len()))
+    }
+    for i in 0..c.codes.len() {
+        c.vars_at.push(c.vars.len().to_u32())
+        let code = c.codes[i].to_u64()
+        if code == 0 { continue }
+        c.codes[i] = codes[code - 1]
+        c.vars.push_bytes(words.view_range(places[code - 1].0, places[code - 1].1))
+    }
+    c.split = true
+    c.last = 0
+}
+
+/// Writes the value of a line, and says what kind it is. Without a value it writes nothing.
+pub fn Column.write(c: Column, row: u64, mut out: std.bytes.Bytes) -> u8 {
+    if row >= c.codes.len() || c.codes[row] == 0 { return 0 }
+    let entry = c.dict.entry(c.codes[row].to_u64())
+    if c.split { join(entry[1..], c.vars.view_range(c.vars_at[row].to_u64(), c.vars.len()), mut out) } else { out.push_bytes(entry[1..]) }
+    entry[0]
+}
+
+/// Whether the newest line has a value in this column.
+@inline
+pub fn Table.has(t: Table, col: u64) -> bool { t.cols[col].codes.len() == t.ts.len() && t.cols[col].codes[t.ts.len() - 1] != 0 }
+
+/// The text of a field of the newest line, or nothing.
+pub fn Table.text(t: Table, col: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = t.cols[col].write(t.ts.len() - 1, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Whether the newest line has no field at all.
+pub fn Table.is_blank(t: Table) -> bool {
+    for i in 0..t.cols.len() { if t.has(i) { return false } }
+    true
+}
+
+/// Takes the newest line away.
+pub fn Table.drop_last(mut t: Table) { t.keep_first(t.ts.len() - 1) }
+
+/// Forgets the lines after the first `n`.
+pub fn Table.keep_first(mut t: Table, n: u64) {
+    t.ts.truncate(n)
+    for i in 0..t.cols.len() {
+        t.cols[i].codes.truncate(n)
+        t.cols[i].vars_at.truncate(n)
+    }
+}
+
+/// Takes a field of the newest line away.
+pub fn Table.unset(mut t: Table, col: u64) {
+    if t.has(col) { t.cols[col].codes[t.ts.len() - 1] = 0 }
+}
+
+pub fn Table.mark(t: Table) -> Mark { Mark { rows: t.rows(), size: t.size, raw: t.raw, cols: [(c.dict.len().to_u32(), c.split, c.vars.len()) for c in t.cols] } }
+
+/// Goes back to how the table was, without what came after.
+pub fn Table.undo(mut t: Table, m: Mark) {
+    t.ts.truncate(m.rows)
+    while t.cols.len() > m.cols.len() {
+        let last = t.cols.len() - 1
+        let _ = t.by_key.remove(t.cols[last].key.clone())
+        t.cols.truncate(last)
+    }
+    for i in 0..t.cols.len() {
+        let (values, was_split, vars) = m.cols[i]
+        t.cols[i].codes.truncate(m.rows)
+        t.cols[i].vars_at.truncate(m.rows)
+        t.cols[i].last = 0
+        if t.cols[i].next.to_u64() >= m.cols.len() { t.cols[i].next = 0 }
+        // A column that was split since then keeps its patterns. They do no harm.
+        if t.cols[i].split != was_split { continue }
+        t.cols[i].dict.cut(values.to_u64())
+        t.cols[i].vars.truncate(vars)
+    }
+    t.size = m.size
+    t.raw = m.raw
+}
+
+priv fn put_line(mut t: Table, n: u64, message: str) {
+    t.begin(n.to_i64())
+    t.put(COL_MESSAGE, TAG_STR, message)
+    let id = t.column(COL_MESSAGE, "@id")
+    t.put(id, TAG_STR, "user-$n")
+    if n % 2 == 0 {
+        let even = t.column(id, "@even")
+        t.put(even, TAG_NUM, "${n / 2}")
+    }
+}
+
+priv fn read_back(t: Table, key: str, row: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let tag = t.cols[t.find(key) ?? return "no column"].write(row, mut out)
+    if tag == 0 { "none" } else { out.to_str() ?? "?" }
+}
+
+test "lines come back as they were" {
+    let t = Table.new()
+    for i in 0..5_000u64 { put_line(mut t, i, "request $i took ${i % 40}ms") }
+    assert t.rows() == 5_000 && t.cols[COL_MESSAGE].dict.len() == 1 && t.cols[COL_MESSAGE].split
+    // So many different values that the column was split on the way.
+    let id = t.find("@id") ?? 0
+    assert t.cols[id].split && t.cols[id].dict.len() == 1
+    for i in [0u64, 1, 2047, 2048, 2049, 4999] {
+        assert read_back(t, "message", i) == "request $i took ${i % 40}ms" && read_back(t, "@id", i) == "user-$i"
+        assert read_back(t, "@even", i) == (if i % 2 == 0 { "${i / 2}" } else { "none" })
+    }
+}
+
+test "going back leaves nothing of a request" {
+    let t = Table.new()
+    for i in 0..1_000u64 { put_line(mut t, i, "a $i") }
+    let before = t.mark()
+    let size = t.size
+    for i in 1_000..4_000u64 {
+        put_line(mut t, i, "b $i")
+        let c = t.column(0, "@new${i % 7}")
+        t.put(c, TAG_BOOL, "true")
+    }
+    t.undo(before)
+    assert t.rows() == 1_000 && t.size == size && t.cols.len() == 7 && t.cols[COL_MESSAGE].dict.len() == 1
+    put_line(mut t, 1_000, "c 1")
+    assert read_back(t, "message", 1_000) == "c 1" && read_back(t, "@id", 999) == "user-999" && read_back(t, "@id", 1_000) == "user-1000"
+    t.unset(COL_MESSAGE)
+    assert !t.has(COL_MESSAGE) && read_back(t, "message", 1_000) == "none"
+}

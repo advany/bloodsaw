@@ -1,0 +1,603 @@
+/// Makes a line out of what a sender said about it. Whatever a program calls them, the message, the status, the service, the
+/// host and the time go where Datadog puts them. All other fields become attributes, with an @ in front of their name.
+///
+/// If the message is JSON, its fields are the fields of the line. If it is text, it may still say how bad it is.
+namespace bloodsaw
+
+/// What a field with a well-known name is.
+@derive(Copy, Eq)
+pub enum Role { Keep, Message, Status, Service, Source, Host, Time, Trace, Span }
+
+/// These are the names that Datadog knows too, and those of a few common loggers.
+pub fn role_of(key: str) -> Role {
+    match key {
+        "@message" | "@msg" | "@log" | "@@message" | "@@m" | "@short_message" => .Message
+        "@status" | "@severity" | "@level" | "@lvl" | "@loglevel" | "@log_level" | "@log.level" | "@levelname" | "@severity_text" | "@severityText" | "@syslog.severity" | "@@level" | "@@l" => .Status
+        "@service" | "@service.name" | "@service_name" | "@dd.service" | "@syslog.appname" => .Service
+        "@ddsource" => .Source
+        "@host" | "@hostname" | "@host.name" | "@host.hostname" | "@syslog.hostname" => .Host
+        "@timestamp" | "@@timestamp" | "@_timestamp" | "@Timestamp" | "@time" | "@ts" | "@date" | "@datetime" | "@eventTime" | "@published_date" | "@syslog.timestamp" | "@@t" | "@asctime" => .Time
+        "@trace_id" | "@dd.trace_id" | "@trace.id" | "@traceId" | "@traceID" | "@contextMap.dd.trace_id" | "@named_tags.dd.trace_id" | "@otel.trace_id" => .Trace
+        "@span_id" | "@dd.span_id" | "@span.id" | "@spanId" | "@spanID" | "@contextMap.dd.span_id" | "@named_tags.dd.span_id" | "@otel.span_id" => .Span
+        _ => .Keep
+    }
+}
+
+/// Lists within lists and objects within objects go this deep. What is deeper stays JSON.
+const DEEP: u64 = 20
+
+/// The line that is being made.
+pub struct Draft {
+    /// When the request came.
+    pub now: i64 = 0
+    /// The name of the field that is being read, with those above it.
+    priv path: Vec<u8> = []
+    priv prev: u64 = 0
+    /// How bad the line says it is, and how bad the sender thinks it is.
+    priv status: str = ""
+    priv said: str = ""
+    priv timed: bool = false
+    /// Whether the text may say when it was written, because nothing else does.
+    pub look_for_time: bool = false
+    /// Fields that found no column, because there are so many different ones.
+    priv more: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv trace: u64 = 0
+    priv span: u64 = 0
+}
+
+/// Whether the line itself said when it was written.
+pub fn Draft.has_time(d: Draft) -> bool { d.timed }
+
+/// Starts a line.
+pub fn Draft.start(mut d: Draft, mut t: Table) {
+    t.begin(d.now)
+    d.prev = COL_HOST
+    d.status = ""
+    d.said = ""
+    d.timed = false
+    d.more.clear()
+}
+
+/// Finishes the line. One without anything in it is taken away again.
+pub fn Draft.finish(mut d: Draft, mut t: Table) {
+    if d.more.len() > 0 {
+        d.more.push_byte('}')
+        let col = t.column(d.prev, "@more")
+        t.put(col, TAG_JSON, d.more)
+    }
+    if t.is_blank() {
+        t.drop_last()
+        return
+    }
+    if !t.has(COL_STATUS) { t.put(COL_STATUS, TAG_STR, if d.status.len() > 0 { d.status } else if d.said.len() > 0 { status_of(d.said) } else { "info" }) }
+}
+
+/// When the line was written. A time that is more than a day ahead can't be right.
+pub fn Draft.time(mut d: Draft, mut t: Table, ts: i64) {
+    if ts > d.now + DAY_NS || ts < 0 { return }
+    t.ts[t.ts.len() - 1] = ts
+    d.timed = true
+}
+
+/// When the sender says it was written. A time in the line itself goes before that.
+pub fn Draft.sender_time(mut d: Draft, mut t: Table, ts: i64) {
+    if d.timed || ts > d.now + DAY_NS || ts < 0 { return }
+    t.ts[t.ts.len() - 1] = ts
+}
+
+/// How bad the line is, from a field that only says that.
+pub fn Draft.sure_status(mut d: Draft, s: str) { d.status = s.clone() }
+
+/// A field with whatever value the parser stands at.
+pub fn Draft.any_field(mut d: Draft, mut t: Table, name: [u8], mut p: std.json.Pull) fails { std.json.Bad } {
+    let had = d.enter(name)
+    d.any_value(mut t, mut p, 0)?
+    d.path.truncate(had)
+}
+
+/// How bad the sender thinks the line is. What the line itself says goes before that.
+pub fn Draft.sender_status(mut d: Draft, s: str) { d.said = s.clone() }
+
+/// A field that every line can have, such as the service. The first one counts.
+pub fn Draft.fixed(d: Draft, mut t: Table, col: u64, text: [u8]) {
+    let _ = d.now
+    if text.len() > 0 && !t.has(col) { t.put(col, TAG_STR, text) }
+}
+
+pub fn Draft.trace_id(mut d: Draft, mut t: Table, text: [u8]) {
+    if text.len() == 0 { return }
+    d.trace = t.column(d.trace, "trace_id")
+    if !t.has(d.trace) { t.put(d.trace, TAG_STR, text) }
+}
+
+pub fn Draft.span_id(mut d: Draft, mut t: Table, text: [u8]) {
+    if text.len() == 0 { return }
+    d.span = t.column(d.span, "span_id")
+    if !t.has(d.span) { t.put(d.span, TAG_STR, text) }
+}
+
+/// Tags as Datadog writes them: `env:prod,team:web,urgent`.
+pub fn Draft.tags(mut d: Draft, mut t: Table, text: [u8]) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), ',')
+        let tag = std.bytes.trim_ascii(text[at..end])
+        at = end + 1
+        if tag.len() == 0 { continue }
+        let colon = std.bytes.find_byte(tag, 0, tag.len(), ':')
+        if colon == tag.len() || colon == 0 { d.tag(mut t, "tags", tag) } else { d.tag(mut t, tag[..colon], tag[colon + 1..]) }
+    }
+}
+
+/// One tag. If the line has it already with another value, it gets both.
+pub fn Draft.tag(mut d: Draft, mut t: Table, key: [u8], value: [u8]) {
+    let name: [u8] = key
+    // Names that mean something else already.
+    let col: u64 = if std.bytes.eq(name, "service") { COL_SERVICE } else if std.bytes.eq(name, "source") { COL_SOURCE } else if std.bytes.eq(name, "host") { COL_HOST } else { NO_COLUMN }
+    if col != NO_COLUMN && !t.has(col) {
+        t.put(col, TAG_STR, value)
+        return
+    }
+    if col != NO_COLUMN || std.bytes.eq(name, "status") || std.bytes.eq(name, "message") || std.bytes.eq(name, "trace_id") || std.bytes.eq(name, "span_id") || name[0] == '@' {
+        let whole = name.to_vec()
+        whole.push(':')
+        whole.push_bytes(value)
+        d.tag(mut t, "tags", whole)
+        return
+    }
+    let at = t.column(d.prev, name)
+    d.prev = at
+    if !t.has(at) {
+        t.put(at, TAG_STR, value)
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    let had = std.bytes.Bytes.new()
+    if t.cols[at].write(t.ts.len() - 1, mut had) == TAG_JSON {
+        if any_in_json(had, [], { _, x => std.bytes.eq(x, value) }) { return }
+        out.push_bytes(had.view_range(0, had.len() - 1))
+    } else {
+        if std.bytes.eq(had, value) { return }
+        out.push_byte('[')
+        std.json.push_str_bytes(mut out, had)
+    }
+    out.push_byte(',')
+    std.json.push_str_bytes(mut out, value)
+    out.push_byte(']')
+    t.put(at, TAG_JSON, out)
+}
+
+pub const NO_COLUMN: u64 = 0xffff_ffff_ffff_ffff
+
+// ---------------------------------------------------------------------------------------------------------
+// Fields
+
+/// A field with its name and value. `text` is the value without quotation marks.
+pub fn Draft.field(mut d: Draft, mut t: Table, name: [u8], tag: u8, text: [u8]) {
+    let had = d.enter(name)
+    d.value(mut t, tag, text)
+    d.path.truncate(had)
+}
+
+/// Goes into a field. Returns how to get out again: `d.path.truncate(had)`.
+priv fn Draft.enter(mut d: Draft, name: [u8]) -> u64 {
+    let had = d.path.len()
+    if had == 0 { d.path.push('@') } else { d.path.push('.') }
+    d.path.push_bytes(name)
+    had
+}
+
+/// The value of the field that `path` names.
+priv fn Draft.value(mut d: Draft, mut t: Table, tag: u8, text: [u8]) {
+    let col = if t.cols.len() < MAX_COLUMNS { t.column(d.prev, d.path) } else {
+        // No new names any more. Those that are known have their column.
+        match t.find(std.text.from_utf8_lossy(d.path)) {
+            .Some(i) => i
+            .None => {
+                d.more.push_byte(if d.more.len() == 0 { '{' } else { ',' })
+                std.json.push_str_bytes(mut d.more, d.path.view_range(1, d.path.len()))
+                d.more.push_byte(':')
+                if tag == TAG_STR { std.json.push_str_bytes(mut d.more, text) } else { d.more.push_bytes(text) }
+                return
+            }
+        }
+    }
+    d.prev = col
+    let role = t.cols[col].role
+    if role != .Keep && d.known(mut t, role, tag, text) { return }
+    t.put(col, tag, text)
+}
+
+/// A field with a well-known name. Returns whether that is all, or the field also has to be kept under its own name.
+priv fn Draft.known(mut d: Draft, mut t: Table, role: Role, tag: u8, text: [u8]) -> bool {
+    match role {
+        .Message => {
+            if tag != TAG_STR || t.has(COL_MESSAGE) { return false }
+            d.message(mut t, text)
+            true
+        }
+        .Status => {
+            // `"status": 200` is about something else.
+            if d.status.len() == 0 && tag != TAG_JSON && tag != TAG_BOOL && level_in(text) is .Some(s) { d.status = s }
+            std.bytes.eq(d.path, "@status") && d.status.len() > 0 && tag == TAG_STR
+        }
+        .Service | .Source | .Host => {
+            let at = if role == .Service { COL_SERVICE } else if role == .Source { COL_SOURCE } else { COL_HOST }
+            if tag != TAG_STR || text.len() == 0 { return false }
+            t.put(at, TAG_STR, text)
+            true
+        }
+        .Time => {
+            if d.timed || tag == TAG_JSON || tag == TAG_BOOL { return false }
+            let .Some(ts) = parse_time(text, d.now) else { return false }
+            d.time(mut t, ts)
+            d.timed
+        }
+        .Trace | .Span => {
+            if tag == TAG_JSON || tag == TAG_BOOL { return false }
+            if role == .Trace { d.trace_id(mut t, text) } else { d.span_id(mut t, text) }
+            true
+        }
+        .Keep => false
+    }
+}
+
+/// How bad a line is, if the text says that. Numbers are those of syslog, or 10 to 60 as pino and bunyan write them.
+pub fn level_in(text: [u8]) -> Option<str> {
+    if text.len() == 0 || text.len() > 20 { return .None }
+    let first = text[0]
+    if first >= '0' && first <= '9' {
+        if text.len() == 1 && first <= '7' { return .Some(status_of(std.text.from_utf8_lossy(text))) }
+        if text.len() == 2 && text[1] == '0' && first >= '1' && first <= '6' {
+            return .Some(match first {
+                '1' | '2' => "debug"
+                '3' => "info"
+                '4' => "warn"
+                '5' => "error"
+                _ => "emergency"
+            })
+        }
+        return .None
+    }
+    for c in text { if !((c | 32) >= 'a' && (c | 32) <= 'z') { return .None } }
+    .Some(status_of(std.text.from_utf8_lossy(text)))
+}
+
+/// All fields of a JSON object. The parser stands at its beginning.
+pub fn Draft.object(mut d: Draft, mut t: Table, mut p: std.json.Pull, depth: u64) fails { std.json.Bad } {
+    p.enter_object()?
+    while p.next_field_key_bytes(mut d.scratch)? is .Some(key) {
+        let had = d.enter(key)
+        d.any_value(mut t, mut p, depth)?
+        d.path.truncate(had)
+    }
+}
+
+/// The value of the field that `path` names.
+pub fn Draft.any_value(mut d: Draft, mut t: Table, mut p: std.json.Pull, depth: u64) fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => p.read_null()?
+        .Str => {
+            let text = std.mem.take(mut d.scratch)
+            let s = p.read_str_bytes(mut text)?
+            d.value(mut t, TAG_STR, s)
+            d.scratch = text
+        }
+        .Number => {
+            let raw = p.read_raw()?
+            d.value(mut t, TAG_NUM, std.bytes.trim_ascii(raw))
+        }
+        .Bool => {
+            let raw = p.read_raw()?
+            d.value(mut t, TAG_BOOL, std.bytes.trim_ascii(raw))
+        }
+        .Object => {
+            if depth < DEEP { d.object(mut t, mut p, depth + 1)? } else {
+                let raw = p.read_raw()?
+                d.value(mut t, TAG_JSON, std.bytes.trim_ascii(raw))
+            }
+        }
+        .Array => {
+            let raw = p.read_raw()?
+            d.value(mut t, TAG_JSON, std.bytes.trim_ascii(raw))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The message
+
+/// The text of the line. It can be JSON, and then its fields are the fields of the line.
+pub fn Draft.message(mut d: Draft, mut t: Table, text: [u8]) {
+    let s = std.bytes.trim_ascii(text)
+    if s.len() > 1 && s[0] == '{' && s[s.len() - 1] == '}' && is_json(s) {
+        // Fields within the message have no name in front of them.
+        let path = std.mem.take(mut d.path)
+        let p = std.json.Pull.new(s)
+        let _: Option<()> = try d.object(mut t, mut p, 0)
+        d.path = path
+        return
+    }
+    t.put(COL_MESSAGE, TAG_STR, text)
+    d.read_text(mut t, text)
+}
+
+priv fn is_json(s: [u8]) -> bool {
+    let p = std.json.Pull.new(s)
+    let ok: Option<()> = try p.skip_value()
+    ok.is_some() && p.at_end()
+}
+
+/// What a text says about itself: when it was written, how bad it is, and what a web server or logfmt puts in it.
+priv fn Draft.read_text(mut d: Draft, mut t: Table, text: [u8]) {
+    let from: u64 = 0
+    if d.look_for_time && !d.timed {
+        if text.len() > 0 && (text[0] == '[' || text[0] == '<') { from = 1 }
+        if time_at(text, from, d.now) is .Some(f) {
+            d.time(mut t, f.ts)
+            from = f.end
+        } else if time_of_word(text) is .Some(ts) { d.time(mut t, ts) }
+    }
+    if text.len() > 0 && text[text.len() - 1] == '"' || std.bytes.find(text, 0, text.len(), "\" ") < text.len() { if d.access_line(mut t, text) { return } }
+    if is_logfmt(text) {
+        d.logfmt(mut t, text)
+        return
+    }
+    if d.status.len() == 0 && find_level(text) is .Some(s) { d.status = s }
+}
+
+/// Seconds since 1970 as one of the first two words, as Blue Gene and Thunderbird write them: `- 1131566461 2005.11.09 …`
+priv fn time_of_word(text: [u8]) -> Option<i64> {
+    let at: u64 = 0
+    for _ in 0..2u64 {
+        let end = std.bytes.find_byte(text, at, text.len(), ' ')
+        if end - at >= 10 && end - at <= 20 && text[at] == '1' {
+            let word = text[at..end]
+            for c in word { if !(c >= '0' && c <= '9' || c == '.') { return .None } }
+            return time_of_digits(word)
+        }
+        if end == text.len() { break }
+        at = end + 1
+    }
+    .None
+}
+
+/// Words that say how bad a line is, in the first part of it: `ERROR`, `[warn]`, `INFO:`. In small letters they only count
+/// between brackets or in front of a colon.
+@overflow(wrap)
+pub fn find_level(text: [u8]) -> Option<str> {
+    let n = std.num.min(text.len(), 160)
+    let head = text[..n]
+    // I1231 10:11:12.345678, as Google's glog and Kubernetes write it
+    if n > 20 && (head[0] == 'I' || head[0] == 'W' || head[0] == 'E' || head[0] == 'F') && head[1] >= '0' && head[1] <= '1' && head[2] >= '0' && head[2] <= '9' && head[5] == ' ' && head[8] == ':' {
+        return .Some(match head[0] { 'I' => "info", 'W' => "warn", 'E' => "error", _ => "emergency" })
+    }
+    let i: u64 = 0
+    while i < n {
+        let c = head[i]
+        if !((c | 32) >= 'a' && (c | 32) <= 'z') {
+            i += 1
+            continue
+        }
+        let end = i
+        let small = false
+        while end < n && ((head[end] | 32) >= 'a' && (head[end] | 32) <= 'z') {
+            if head[end] >= 'a' { small = true }
+            end += 1
+        }
+        let len = end - i
+        let alone = (i == 0 || !(head[i - 1] >= '0' && head[i - 1] <= '9' || head[i - 1] == '_' || head[i - 1] == '.' || head[i - 1] == '/' || head[i - 1] == '-')) && (end == n || !(head[end] >= '0' && head[end] <= '9' || head[end] == '_' || head[end] == '.' || head[end] == '/' || head[end] == '-' || head[end] == '\''))
+        if alone && len >= 3 && len <= 11 {
+            // Warn: and [error], but not an error in a sentence.
+            let marked = end < n && (head[end] == ':' || head[end] == ']' && i > 0 && head[i - 1] == '[' || head[end] == '>' && i > 0 && head[i - 1] == '<' || head[end] == '|') && (i == 0 || head[i - 1] == '[' || head[i - 1] == '<' || head[i - 1] == '|' || head[i - 1] == ' ')
+            if (!small || marked) && level_word(head[i..end]) is .Some(s) { return .Some(s) }
+        }
+        i = end + 1
+    }
+    .None
+}
+
+/// The level that a word names, in capitals or not.
+priv fn level_word(w: [u8]) -> Option<str> {
+    for (name, means) in LEVELS { if same_letters(w, name) { return .Some(means.clone()) } }
+    .None
+}
+
+const LEVELS: [(str, str); 22] = [
+    ("INFO", "info"), ("ERROR", "error"), ("WARN", "warn"), ("WARNING", "warn"), ("DEBUG", "debug"), ("FATAL", "emergency"), ("TRACE", "debug"), ("NOTICE", "notice"), ("CRITICAL", "critical"), ("CRIT", "critical"), ("ERR", "error"),
+    ("SEVERE", "error"), ("ALERT", "alert"), ("EMERG", "emergency"), ("EMERGENCY", "emergency"), ("PANIC", "emergency"), ("VERBOSE", "debug"), ("INFORMATION", "info"), ("FAILURE", "error"), ("WRN", "warn"), ("INF", "info"), ("DBG", "debug")
+]
+
+// ---------------------------------------------------------------------------------------------------------
+// Web servers
+
+/// The end of the text that begins behind a quotation mark. A backslash hides the next one.
+priv fn quote_end(s: [u8], at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s[i] != '"' { i += if s[i] == '\\' { 2 } else { 1 } }
+    std.num.min(i, s.len())
+}
+
+/// `10.0.0.1 - bob [10/Oct/2000:13:55:36 -0700] "GET /x HTTP/1.1" 200 2326 "https://from" "Mozilla/5.0"`, as Apache and nginx
+/// write it. The fields get the names that Datadog gives them.
+priv fn Draft.access_line(mut d: Draft, mut t: Table, s: [u8]) -> bool {
+    let open = std.bytes.find_byte(s, 0, s.len(), '[')
+    if open == s.len() || open > 200 { return false }
+    let .Some(time) = time_at(s, open + 1, d.now) else { return false }
+    if time.end + 3 > s.len() || s[time.end] != ']' || s[time.end + 1] != ' ' || s[time.end + 2] != '"' { return false }
+    let from = time.end + 3
+    let end = quote_end(s, from)
+    if end + 5 > s.len() { return false }
+    let request = s[from..end]
+    let code = s[end + 2..std.num.min(end + 5, s.len())]
+    for c in code { if c < '0' || c > '9' { return false } }
+    let ip_end = std.bytes.find_byte(s, 0, open, ' ')
+    d.field(mut t, "network.client.ip", TAG_STR, s[..ip_end])
+    let user = std.bytes.trim_ascii(s[ip_end..open])
+    let cut = std.bytes.find_byte(user, 0, user.len(), ' ')
+    if cut + 1 < user.len() && user[cut + 1] != '-' { d.field(mut t, "http.auth", TAG_STR, user[cut + 1..]) }
+    let a = std.bytes.find_byte(request, 0, request.len(), ' ')
+    if a < request.len() {
+        d.field(mut t, "http.method", TAG_STR, request[..a])
+        let b = std.bytes.find_byte(request, a + 1, request.len(), ' ')
+        d.field(mut t, "http.url", TAG_STR, request[a + 1..b])
+        if b + 6 < request.len() { d.field(mut t, "http.version", TAG_STR, request[b + 6..]) }
+    }
+    d.field(mut t, "http.status_code", TAG_NUM, code)
+    let at = end + 6
+    let size_end = std.bytes.find_byte(s, std.num.min(at, s.len()), s.len(), ' ')
+    if at < size_end && s[at] >= '1' && s[at] <= '9' { d.field(mut t, "network.bytes_written", TAG_NUM, s[at..size_end]) }
+    if size_end + 2 < s.len() && s[size_end + 1] == '"' {
+        let z = quote_end(s, size_end + 2)
+        if z > size_end + 2 && s[size_end + 2] != '-' { d.field(mut t, "http.referer", TAG_STR, s[size_end + 2..z]) }
+        if z + 3 < s.len() && s[z + 2] == '"' {
+            let y = quote_end(s, z + 3)
+            if y > z + 3 && s[z + 3] != '-' { d.field(mut t, "http.useragent", TAG_STR, s[z + 3..y]) }
+        }
+    }
+    if !d.timed { d.time(mut t, time.ts) }
+    if d.status.len() == 0 { d.status = if code[0] == '5' { "error" } else if code[0] == '4' { "warn" } else { "info" } }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// logfmt
+
+/// Whether a text is only names with values: `level=info msg="it works" took=12ms`.
+priv fn is_logfmt(s: [u8]) -> bool {
+    let at: u64 = 0
+    let n: u64 = 0
+    while next_pair(s, mut at) is .Some(_) { n += 1 }
+    n >= 2 && at == s.len()
+}
+
+@derive(Copy)
+priv struct Pair { key_end: u64, key: u64, from: u64, to: u64, quoted: bool }
+
+/// The next name with its value. If there is something else, `at` stays where that begins.
+@overflow(wrap)
+priv fn next_pair(s: [u8], mut at: u64) -> Option<Pair> {
+    let i = at
+    while i < s.len() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') { i += 1 }
+    if i == s.len() { at = i }
+    let key = i
+    while i < s.len() && ((s[i] | 32) >= 'a' && (s[i] | 32) <= 'z' || s[i] >= '0' && s[i] <= '9' || s[i] == '_' || s[i] == '.' || s[i] == '-' || s[i] == '@' || s[i] == '/') { i += 1 }
+    if i == key || i >= s.len() || s[i] != '=' { return .None }
+    let key_end = i
+    i += 1
+    if i < s.len() && s[i] == '"' {
+        let end = quote_end(s, i + 1)
+        if end >= s.len() || end + 1 < s.len() && s[end + 1] != ' ' && s[end + 1] != '\n' { return .None }
+        at = end + 1
+        return .Some(Pair { key, key_end, from: i + 1, to: end, quoted: true })
+    }
+    let from = i
+    while i < s.len() && s[i] != ' ' && s[i] != '\n' { i += 1 }
+    at = i
+    .Some(Pair { key, key_end, from, to: i, quoted: false })
+}
+
+/// The fields of a logfmt line. The message stays the whole line.
+priv fn Draft.logfmt(mut d: Draft, mut t: Table, s: [u8]) {
+    let path = std.mem.take(mut d.path)
+    let at: u64 = 0
+    while next_pair(s, mut at) is .Some(p) {
+        let v = s[p.from..p.to]
+        let plain: Vec<u8> = []
+        if p.quoted && std.bytes.find_byte(v, 0, v.len(), '\\') < v.len() {
+            let skip = false
+            for c in v {
+                if c == '\\' && !skip {
+                    skip = true
+                    continue
+                }
+                plain.push(if skip && c == 'n' { '\n' } else if skip && c == 't' { '\t' } else { c })
+                skip = false
+            }
+            v = plain
+        }
+        let number = !p.quoted && v.len() > 0 && v.len() < 25 && is_number(v)
+        d.field(mut t, s[p.key..p.key_end], if number { TAG_NUM } else { TAG_STR }, v)
+    }
+    d.path = path
+}
+
+/// Whether a text is a number as JSON writes one.
+@overflow(wrap)
+pub fn is_number(s: [u8]) -> bool {
+    let i: u64 = if s.len() > 0 && s[0] == '-' { 1 } else { 0 }
+    let from = i
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' { i += 1 }
+    if i == from || i - from > 1 && s[from] == '0' { return false }
+    if i < s.len() && s[i] == '.' {
+        from = i + 1
+        i += 1
+        while i < s.len() && s[i] >= '0' && s[i] <= '9' { i += 1 }
+        if i == from { return false }
+    }
+    i == s.len()
+}
+
+priv fn make(text: str) -> Table {
+    let t = Table.new()
+    let d = Draft { now: 1_798_711_872_000_000_000, look_for_time: true }
+    d.start(mut t)
+    d.message(mut t, text)
+    d.finish(mut t)
+    t
+}
+
+/// Every field of a line, in order of their names.
+pub fn line_text(t: Table, row: u64) -> str {
+    let out: Vec<str> = []
+    for c in t.cols {
+        let b = std.bytes.Bytes.new()
+        let tag = c.write(row, mut b)
+        if tag != 0 { out.push("${c.key}=${std.text.from_utf8_lossy(b)}${if tag == TAG_NUM { "#" } else { "" }}") }
+    }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+test "a JSON message becomes the fields of the line" {
+    let t = make("{\"level\":\"error\",\"msg\":\"it broke\",\"time\":\"2026-12-31T09:00:00Z\",\"http\":{\"status_code\":500,\"ok\":false,\"tags\":[1,2]},\"service\":\"web\",\"n\":null,\"dd\":{\"trace_id\":\"77\"}}")
+    assert line_text(t, 0) == "@http.ok=false @http.status_code=500# @http.tags=[1,2] @level=error message=it broke service=web status=error trace_id=77"
+    assert show_time(t.ts[0]) == "2026-12-31T09:00:00.000Z"
+    // A status that is a number of HTTP is not how bad the line is.
+    assert line_text(make("{\"status\":200,\"message\":\"ok\"}"), 0) == "@status=200# message=ok status=info"
+    assert line_text(make("{\"status\":\"warning\",\"level\":30}"), 0) == "@level=30# status=warn"
+    assert line_text(make("{\"level\":50,\"time\":1798711872345,\"msg\":\"pino\"}"), 0) == "@level=50# message=pino status=error"
+    // JSON in the text of JSON, as Docker writes it.
+    assert line_text(make("{\"log\":\"{\\\"level\\\":\\\"warn\\\",\\\"message\\\":\\\"inner\\\"}\",\"stream\":\"stderr\"}"), 0) == "@level=warn @stream=stderr message=inner status=warn"
+    assert line_text(make("{\"half\": "), 0) == "message={\"half\":  status=info" && make("{}").rows() == 0
+}
+
+test "text says how bad it is, and when it was written" {
+    let t = make("081109 203615 148 INFO dfs.DataNode: PacketResponder 1 for block blk_38 terminating")
+    assert line_text(t, 0).ends_with("status=info") && show_time(t.ts[0]) == "2008-11-09T20:36:15.000Z"
+    assert show_time(make("- 1131566461 2005.11.09 dn228 Nov 9 12:01:01").ts[0]) == "2005-11-09T20:01:01.000Z"
+    for (text, status) in [("2026-12-31 10:00:00 ERROR it broke", "error"), ("[warn] low", "warn"), ("there was an error in it", "info"), ("Error: no such file", "error"), ("E1231 10:11:12.123456 1 main.go:5] no", "error"), ("WARN  [main] x", "warn"), ("/var/ERROR/x is fine", "info"), ("2026/12/31 10:00:00 [error] 12#12: *1 open()", "error"), ("level=warn msg=\"a b\"", "warn"), ("INFORMATION x", "info"), ("ERRORS: 5", "info")] {
+        assert line_text(make(text), 0).ends_with("status=$status")
+    }
+}
+
+test "lines of web servers and logfmt" {
+    let t = make("10.0.0.1 - bob [31/Dec/2026:10:00:00 +0100] \"GET /a?b=1 HTTP/1.1\" 503 2326 \"https://x.example/\" \"Mozilla/5.0 (X)\"")
+    assert line_text(t, 0).starts_with("@http.auth=bob @http.method=GET @http.referer=https://x.example/ @http.status_code=503# @http.url=/a?b=1 @http.useragent=Mozilla/5.0 (X) @http.version=1.1 @network.bytes_written=2326# @network.client.ip=10.0.0.1 message=")
+    assert line_text(t, 0).ends_with("status=error") && show_time(t.ts[0]) == "2026-12-31T09:00:00.000Z"
+    assert line_text(make("level=info msg=\"it \\\"works\\\"\" took=12ms n=5 service=api"), 0) == "@level=info @msg=it \"works\" @n=5# @took=12ms message=level=info msg=\"it \\\"works\\\"\" took=12ms n=5 service=api service=api status=info"
+    assert line_text(make("not logfmt a=1 b=2"), 0) == "message=not logfmt a=1 b=2 status=info"
+}
+
+test "tags, and the same one twice" {
+    let t = Table.new()
+    let d = Draft { now: 5 }
+    d.start(mut t)
+    d.fixed(mut t, COL_SERVICE, "web")
+    d.tags(mut t, "env:prod, team:a,team:b,team:a,urgent,service:other,url:http://x")
+    d.sender_status("error")
+    d.message(mut t, "hello")
+    d.finish(mut t)
+    assert line_text(t, 0) == "env=prod message=hello service=web status=error tags=[\"urgent\",\"service:other\"] team=[\"a\",\"b\"] url=http://x"
+}

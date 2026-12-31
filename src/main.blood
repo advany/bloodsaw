@@ -1,0 +1,476 @@
+namespace bloodsaw
+
+pub const VERSION: str = "0.1.0"
+pub const PORT: u64 = 7700
+
+const HELP: str = "Bloodsaw keeps the logs of your servers, and finds things in them.
+
+  bloodsaw                    start, and keep everything in ./bloodsaw-data
+  bloodsaw demo               start with a made-up company, to look around
+  bloodsaw import FILE…       add the lines of files. A dash reads them from another program
+  bloodsaw find \"SEARCH\"      show the newest lines that fit, such as \"service:web status:error\"
+
+  --data DIR        another folder                      (or BLOODSAW_DATA)
+  --port N          another port than 7700              (or PORT)
+  --public          accept connections from outside, not only from this computer
+  --keep DAYS       forget lines after so many days, 30 if you leave it out. 0 keeps them all
+  --max-size GB     forget the oldest days when Bloodsaw needs more than this
+  --free-space GB   always leave this much of the disk to others, 5 if you leave it out
+  --syslog N        also take syslog on this port, over UDP and TCP
+  --follow FILE     also take the lines that are added to this file. Can be there more than once
+
+  --service NAME    for import and --follow: the service that the lines are from
+  --source NAME     what wrote them, such as nginx
+  --host NAME       the machine they are from
+  --tags LIST       such as env:prod,team:web
+
+  --from TIME       for find: 2026-12-31T10:00:00Z, or now-1h. A day ago if you leave it out
+  --to TIME         now if you leave it out
+  --lines N         how many lines to show, 100 if you leave it out
+  --by FIELD        count them by a field, such as status or @http.status_code
+  --json            answer with JSON, one object for each line
+
+  --version
+
+Set BLOODSAW_KEY to choose the key to the page yourself, and BLOODSAW_SEND_KEY to the key that
+senders have to use, such as the Datadog API key that your agents already have.
+"
+
+pub struct Options {
+    pub verb: str = "serve"
+    pub data: str = ""
+    pub port: u64 = PORT
+    pub public_: bool = false
+    pub keep: u64 = 30
+    pub max_size: u64 = 0
+    pub free_space: u64 = 5
+    pub syslog: u64 = 0
+    pub follow: Vec<str> = []
+    pub service: str = ""
+    pub source: str = ""
+    pub host: str = ""
+    pub tags: str = ""
+    pub from: str = "now-1d"
+    pub to: str = "now"
+    pub lines: u64 = 100
+    pub by: Vec<str> = []
+    pub json: bool = false
+    pub rest: Vec<str> = []
+}
+
+priv struct Usage { why: str }
+/// Another program is writing in the folder.
+priv struct Busy { dir: str }
+
+priv fn read_options(args: Vec<str>, port: str, data: str) -> Options fails { Usage } {
+    let o = Options { data: data.clone() }
+    if port.len() > 0 { o.port = std.num.parse_u64(port) ?? fail Usage { why: "PORT should be a number, and is $port" } }
+    let i: u64 = 0
+    let first = true
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("--") {
+            if first { o.verb = a } else { o.rest.push(a) }
+            first = false
+            continue
+        }
+        match a {
+            "--public" => {
+                o.public_ = true
+                continue
+            }
+            "--json" => {
+                o.json = true
+                continue
+            }
+            "--version" | "--help" => {
+                o.verb = a[2..].clone()
+                return o
+            }
+            _ => {}
+        }
+        let v = args.get_cloned(i) ?? fail Usage { why: "$a needs a value" }
+        i += 1
+        let text = true
+        match a {
+            "--data" => o.data = v.clone()
+            "--follow" => o.follow.push(v.clone())
+            "--service" => o.service = v.clone()
+            "--source" => o.source = v.clone()
+            "--host" => o.host = v.clone()
+            "--tags" => o.tags = v.clone()
+            "--from" => o.from = v.clone()
+            "--to" => o.to = v.clone()
+            "--by" => o.by.push(v.clone())
+            _ => text = false
+        }
+        if text { continue }
+        if !is_one_of(["--port", "--keep", "--max-size", "--free-space", "--syslog", "--lines"], a) { fail Usage { why: "There is no option $a" } }
+        let n = std.num.parse_u64(v) ?? fail Usage { why: "$a needs a number, and got $v" }
+        match a {
+            "--port" => o.port = n
+            "--keep" => o.keep = n
+            "--max-size" => o.max_size = n
+            "--free-space" => o.free_space = n
+            "--syslog" => o.syslog = n
+            _ => o.lines = n
+        }
+    }
+    if o.port == 0 || o.port > 65_535 || o.syslog > 65_535 { fail Usage { why: "A port is a number from 1 to 65535" } }
+    if o.data.len() == 0 { o.data = if o.verb == "demo" { "bloodsaw-demo" } else { "bloodsaw-data" } }
+    o
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Volume } {
+        try {
+            let o = read_options(std.os.args(), std.sys.Env.var("PORT") ?? "", std.sys.Env.var("BLOODSAW_DATA") ?? "")?
+            match o.verb {
+                "help" => std.sys.Stdio.write_out(HELP)?
+                "version" => std.sys.Stdio.write_out("bloodsaw $VERSION\n")?
+                "serve" | "demo" => serve(o)?
+                "import" => import_files(o)?
+                "find" => find_here(o)?
+                v => fail Usage { why: "There is no command $v" }
+            }
+            0
+        } catch {
+            Usage { why } => complain("$why. Run bloodsaw --help to see what there is.")
+            SearchError { why } => complain("$why.")
+            Bad { why } => complain("$why.")
+            NoAnswer { why } => complain("$why.")
+            Busy { dir } => complain("Another Bloodsaw is using the folder $dir. Stop that one first, choose another folder with --data, or send the file to it: curl --data-binary @FILE http://localhost:$PORT/lines")
+            std.sys.IoError { path, kind } => complain(if kind is .Other { code } && (code == 48 || code == 98) { "Something else is using that port. Choose another one with --port." } else { "$path: ${std.text.show(kind)}" })
+            _ => complain("The server could not start.")
+        }
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+/// Keeps others from writing in a folder. This ends when the program does, however it ends.
+priv fn lock_folder(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, Busy } {
+    if !std.sys.Fs.exists(dir)? {
+        let above = std.path.parent(dir) ?? ""
+        if above.len() > 0 { std.sys.Fs.make_dir_all(above)? }
+        // Logs know a lot, and your key is in it, so other users of this computer can't look inside.
+        std.sys.Fs.create_dir_mode(dir, 0o700) ?? ()
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    let fd = std.sys.Fs.open("$dir/lock", .ReadWriteCreate)?
+    let mine: Option<()> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+    if mine is .None {
+        std.sys.Fs.close_quiet(move fd)
+        fail Busy { dir: dir.clone() }
+    }
+    fd
+}
+
+pub fn is_one_of(list: [str], x: str) -> bool {
+    for y in list { if x == y { return true } }
+    false
+}
+
+pub fn with_commas(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+/// A size as people say it: 1.2 GB.
+pub fn show_size(n: u64) -> str {
+    let units: [str; 5] = ["bytes", "KB", "MB", "GB", "TB"]
+    let x = n.to_f64()
+    let i: u64 = 0
+    while x >= 1000.0 && i < 4 {
+        x = x / 1000.0
+        i += 1
+    }
+    if i == 0 { return "$n bytes" }
+    let tenths = (x * 10.0).round().to_u64()
+    if tenths >= 100 { "${(x).round().to_u64()} ${units[i]}" } else { "${tenths / 10}.${tenths % 10} ${units[i]}" }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The server
+
+priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks, Volume } fails { std.sys.IoError, http.RouteConflict, Busy } {
+    let guard = lock_folder(o.data)?
+    defer std.sys.Fs.close_quiet(move guard)
+    provide { Store.Disk(o.data.clone()), Desk.Disk(o.data.clone()) } {
+        for (name, which) in [("BLOODSAW_KEY", true), ("BLOODSAW_SEND_KEY", false)] {
+            if std.sys.Env.var(name) is .Some(key) && key.len() > 0 { change_desk({ mut s => if which { s.key = key.clone() } else { s.send_key = key.clone() } })? }
+        }
+        // Everybody can reach an open server, so then senders need a key.
+        if o.public_ && Desk.read().send_key.len() == 0 {
+            let key = "send_${random_name(32)}"
+            change_desk({ mut s => s.send_key = key.clone() })?
+        }
+        let addr = if o.public_ { http.ANY_ADDR } else { http.LOOPBACK }
+        let listener = http.listen_on(addr, o.port.to_u16())?
+        defer std.sys.Net.close_quiet(move listener)
+        let s = Desk.read()
+        let t = Store.totals()
+        std.sys.Stdio.write_out("
+  Bloodsaw $VERSION is taking lines.
+
+  Open    http://localhost:${o.port}/login?key=${s.key}
+  Send    http://localhost:${o.port}${if s.send_key.len() > 0 { " with the key ${s.send_key}" } else { "" }}
+  Data    ${o.data}, ${with_commas(t.lines)} lines${if o.keep > 0 { ", kept for ${o.keep} days" } else { "" }}
+
+")?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let stop = std.sync.Atomic.new<bool>(false)
+        let limits = http.Config { max_body: 64 * 1024 * 1024, max_head: 64 * 1024, max_headers: 100 }
+        let how = http.ServeOptions { config: limits, tick_ms: .Some(500), drain_ms: 2000, max_conns: 10_000 }
+        let doors = std.num.max(std.tasks.Tasks.width(), 1)
+        scope {
+            // One door for every core. A sender may take any of them. The first has no door, and tidies up.
+            let crew = fork { std.tasks.run_workers(doors, { i => if i == 0 { look_after(stop, o) } else { hold_door(listener, how, stop) } }) }
+            provide { Front } { http.serve_on_signals(listener, signals, how, { _ => .Continue }) ?? () }
+            stop.store(true, .Relaxed)
+            let _ = crew.join_ok()
+        }
+        Store.flush(std.time.wall_ns())?
+        std.sys.Stdio.eprintln("Stopped. Everything is saved.")
+    }
+}
+
+priv fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.Atomic<bool>) needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    provide { Front } {
+        let _: Option<()> = try http.serve_on(listener, how, { _ => if stop.load(.Relaxed) { .Stop } else { .Continue } })
+    }
+}
+
+/// Work that has to be done now and then: putting lines on the disk for good, and forgetting old days.
+priv fn look_after(stop: std.sync.Atomic<bool>, o: Options) needs { Store, std.sys.Clock, std.tasks.Tasks, Volume } {
+    let n: u64 = 0
+    while !stop.load(.Relaxed) {
+        std.tasks.sleep(std.time.millis(1000)) ?? return
+        let now = std.time.wall_ns()
+        Store.sync() ?? ()
+        Store.rest(now) ?? ()
+        if o.keep > 0 && n % 600 == 0 { let _ = Store.forget(day_of(now) - o.keep.to_i64()) ?? 0 }
+        make_room(o, day_of(now))
+        n += 1
+    }
+}
+
+const GB: u64 = 1_000_000_000
+
+/// Forgets the oldest days while there is too little room. With only today left it takes nothing more, so that whatever
+/// else runs on this machine still has its part of the disk.
+priv fn make_room(o: Options, today: i64) needs { Store, Volume } {
+    loop {
+        let free = free_bytes(o.data)
+        let low = free is .Some(f) && f < o.free_space * GB
+        let large = o.max_size > 0 && Store.totals().bytes > o.max_size * GB
+        if !low && !large {
+            Store.set_full(false)
+            return
+        }
+        if !(Store.forget_oldest(today) ?? false) {
+            Store.set_full(true)
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Files
+
+/// What the options say about lines from files, as an address would.
+priv fn about_files(o: Options, file: str) -> str {
+    let out = "file=${encode(file)}"
+    for (name, value) in [("service", o.service.clone()), ("ddsource", o.source.clone()), ("hostname", o.host.clone()), ("ddtags", o.tags.clone())] { if value.len() > 0 { out.push("&$name=${encode(value)}") } }
+    out
+}
+
+/// The name of a file without its folders.
+priv fn last_name(path: str) -> str {
+    let cut: Option<u64> = try path.rfind("/")
+    if cut is .Some(i) { path[i + 1..].clone() } else { path.clone() }
+}
+
+const READ_AT_ONCE: u64 = 4_000_000
+/// Lines from files don't go through the log. These tables are for them.
+const IMPORT_SHARD: u64 = SHARDS
+
+/// Adds the lines of files. Each part of a file becomes a block of its own, so they stay in order.
+priv fn import_files(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Usage, Busy } {
+    if o.rest.len() == 0 { fail Usage { why: "Name a file to import" } }
+    let guard = lock_folder(o.data)?
+    defer std.sys.Fs.close_quiet(move guard)
+    provide { Store.Disk(o.data.clone()) } {
+        for path in o.rest {
+            let t0 = std.perf.now_ns()
+            let (lines, bytes) = import_file(path, about_files(o, if path == "-" { "" } else { last_name(path) }))?
+            let ms = (std.perf.now_ns() - t0) / 1_000_000 + 1
+            std.sys.Stdio.eprintln("$path: ${with_commas(lines)} lines, ${show_size(bytes)}, in ${ms / 1000}.${ms % 1000 / 100} seconds")
+        }
+        let t = Store.totals()
+        std.sys.Stdio.eprintln("${o.data} has ${with_commas(t.lines)} lines now. They were ${show_size(t.raw)}, and take ${show_size(t.bytes)}.")
+    }
+}
+
+priv fn import_file(path: str, about: str) -> (u64, u64) needs { Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    if path == "-" { return import_from(about, .None)? }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    import_from(about, .Some(path.clone()))?
+}
+
+/// Reads a piece of the file, cuts it at the ends of lines, and lets every core make a block of a part.
+priv fn import_from(about: str, path: Option<str>) -> (u64, u64) needs { Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let width = std.num.max(std.tasks.Tasks.width(), 1)
+    let data = std.bytes.Bytes.with_capacity(READ_AT_ONCE * width * 2)
+    let now = std.time.wall_ns()
+    let at: u64 = 0
+    let more = true
+    let lines: u64 = 0
+    let bytes: u64 = 0
+    while more || data.len() > 0 {
+        while more && data.len() < READ_AT_ONCE * width * 2 {
+            let n = if path is .Some(p) { read_piece(p, at, READ_AT_ONCE * 2, mut data)? } else { std.sys.Stdio.read_in(mut data)? }
+            at += n
+            more = n > 0
+        }
+        // Parts of at most so many lines and bytes.
+        let parts: Vec<(u64, u64)> = []
+        let from: u64 = 0
+        while from < data.len() && parts.len() < width * 2 {
+            let to = part_end(data, from)
+            if to == from {
+                // The rest of this line comes with the next piece, unless there is none.
+                if more { break }
+                to = data.len()
+            }
+            parts.push((from, to))
+            from = to
+        }
+        if parts.len() == 0 && more {
+            // One line longer than all that was read.
+            let n = if path is .Some(p) { read_piece(p, at, READ_AT_ONCE * 2, mut data)? } else { std.sys.Stdio.read_in(mut data)? }
+            at += n
+            more = n > 0
+            continue
+        }
+        let gen = Store.reserve(parts.len())
+        let made = std.tasks.for_n_bounded(parts.len(), width, { i => make_block(data.view_range(parts[i].0, parts[i].1), about, now, gen + i) })
+        for (block, info) in made {
+            if info.rows == 0 { continue }
+            Store.put_block(block, info, now)?
+            lines += info.rows
+        }
+        bytes += from
+        data.consume(from)
+    }
+    (lines, bytes)
+}
+
+priv fn read_piece(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_at(fd, at, len, mut into)?
+}
+
+/// Where a part ends that begins here: after at most as many lines as fit in a table, and not in the middle of one.
+@overflow(wrap)
+priv fn part_end(b: [u8], from: u64) -> u64 {
+    let most = std.num.min(b.len(), from + 48_000_000)
+    let at = from
+    for _ in 0..FULL_ROWS {
+        let end = std.bytes.find_byte(b, at, most, '\n')
+        if end == most { return at }
+        at = end + 1
+    }
+    at
+}
+
+priv fn make_block(b: [u8], about: str, now: i64, gen: u64) -> (Vec<u8>, BlockInfo) {
+    let t = Table.new()
+    let none = (Vec.new<u8>(), BlockInfo {})
+    let read: Option<()> = try read_delivery(mut t, b, Delivery { kind: KIND_LINES, now, extra: about.clone() })
+    if read is .None || t.rows() == 0 { return none }
+    encode_block(t, IMPORT_SHARD, gen, mut BlockTools {})
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The terminal
+
+priv fn find_here(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Usage, SearchError, Bad, NoAnswer } {
+    if o.rest.len() > 1 { fail Usage { why: "Put the search between quotation marks" } }
+    if !std.sys.Fs.exists("${o.data}/days")? { fail Usage { why: "There are no lines in the folder ${o.data}" } }
+    let now = std.time.wall_ns()
+    let q = Question { filter: parse_search(if o.rest.len() > 0 { o.rest[0].clone() } else { "" })?, from: if o.from == "all" { std.i64.MIN } else { moment(o.from, now)? }, to: moment(o.to, now)? + 1 }
+    if o.by.len() > 0 { q.cuts.push(Cut { by: o.by.clone() }) } else {
+        q.lines = o.lines
+        q.total = o.lines == 0
+    }
+    provide { Store.Look(o.data.clone()) } {
+        let t0 = std.perf.now_ns()
+        let a = answer(q)?
+        let us = (std.perf.now_ns() - t0) / 1000
+        let out = std.bytes.Bytes.new()
+        if o.by.len() > 0 { for i in 0..std.num.min(a.cuts[0].len(), o.lines) {
+            let g = a.cuts[0][i].clone()
+            if o.json {
+                out.push_byte('{')
+                for k in 0..o.by.len() {
+                    std.json.push_str(mut out, o.by[k])
+                    out.push_byte(':')
+                    push_value(mut out, g.keys[k].0, g.keys[k].1)
+                    out.push_byte(',')
+                }
+                out.push_str("\"count\":${g.count}}\n")
+            } else { out.push_str("${" ".repeat(14 - std.num.min(with_commas(g.count).len(), 14))}${with_commas(g.count)}  ${std.text.join([k.1.clone() for k in g.keys], "  ")}\n") }
+        } } else {
+            // The newest line comes last, where the eye is.
+            let i = a.lines.len()
+            while i > 0 {
+                i -= 1
+                if o.json { push_line(mut out, a.lines[i]) } else { push_plain(mut out, a.lines[i]) }
+                out.push_byte('\n')
+            }
+        }
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.eprintln("${if q.total { "${with_commas(a.total)} lines fit. " } else { "" }}Looked through ${with_commas(a.scanned)} lines in ${us / 1000}.${us % 1000 / 100} ms.")
+    }
+}
+
+/// A line for people: when, how bad, from which service, and its text or its fields.
+priv fn push_plain(mut out: std.bytes.Bytes, l: Line) {
+    out.push_str("${show_time(l.id.ts)} ${l.get("status")}${" ".repeat(6 - std.num.min(l.get("status").len(), 6))} ")
+    let service = l.get("service")
+    if service.len() > 0 { out.push_str("$service ") }
+    let message = l.get("message")
+    if message.len() > 0 {
+        out.push_str(message)
+        return
+    }
+    for (key, _, text) in l.fields { if key.starts_with("@") { out.push_str("$key=$text ") } }
+}
+
+test "options" {
+    let o = read_options(["--port", "80", "find", "status:error", "--data", "/x", "--by", "service", "--keep", "0"], "", "")?
+    assert o.verb == "find" && o.port == 80 && o.rest == ["status:error"] && o.data == "/x" && o.by == ["service"] && o.keep == 0
+    assert read_options([], "5000", "")?.port == 5000 && read_options(["demo"], "", "")?.data == "bloodsaw-demo"
+    let bad = try read_options(["--port", "many"], "", "")
+    assert bad is .Err(u) && u.why == "--port needs a number, and got many"
+    let none = try read_options(["--prot", "5"], "", "")
+    assert none is .Err(u) && u.why == "There is no option --prot"
+}
+
+test "numbers for people" {
+    assert with_commas(5) == "5" && with_commas(1234567) == "1,234,567" && with_commas(123) == "123"
+    assert show_size(999) == "999 bytes" && show_size(1_234_000) == "1.2 MB" && show_size(61_568_514) == "62 MB" && show_size(1_500_000_000_000) == "1.5 TB"
+}

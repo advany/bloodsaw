@@ -1,0 +1,727 @@
+/// Blocks: tables that became part of a file. A block holds up to 65,535 lines in the order of their time, with every field
+/// in a column of its own, and only what a question needs is read.
+///
+///     head, frames…, notes, directory
+///
+/// The head says how long the block is, which times it covers, and where the directory and the notes are. The notes say
+/// which words are in the block (see `notes.blood`), and the directory which columns.
+namespace bloodsaw
+
+const MAGIC: [u8; 8] = b"BLDSAW01"
+pub const HEAD: u64 = 128
+/// A pattern with fewer lines than this keeps its words line by line, and not in streams.
+const STREAM_ROWS: u32 = 16
+/// Values up to this many bytes together are in the directory.
+const SMALL: u64 = 6_000
+
+/// Something is wrong with a file, or it can't be read.
+pub struct Damaged { pub what: str }
+
+/// Where the bytes of blocks come from.
+pub service Source {
+    fn read(at: u64, len: u64, mut into: std.bytes.Bytes) fails { Damaged }
+}
+
+priv fn open_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.open(path, .Read)? }
+
+pub layer Source.File(move path: str): Source needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = open_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+
+    fn read(at: u64, len: u64, mut into: std.bytes.Bytes) fails { Damaged } {
+        into.clear()
+        while into.len() < len {
+            let n = std.sys.Fs.read_at(fd, at + into.len(), len - into.len(), mut into) catch { e => fail Damaged { what: "${e.path}: ${std.text.show(e.kind)}" } }
+            if n == 0 { fail Damaged { what: "A file ends too early." } }
+        }
+    }
+}
+
+/// For a table that is in memory, and needs nothing from a file.
+pub layer Source.Nothing: Source {
+    fn read(_at: u64, _len: u64, mut _into: std.bytes.Bytes) fails { Damaged } { fail Damaged { what: "This table has no file." } }
+}
+
+/// What is known about a block without reading it.
+@derive(Copy)
+pub struct BlockInfo {
+    /// Where it begins in its file, and how long it is.
+    pub at: u64 = 0
+    pub len: u64 = 0
+    pub rows: u64 = 0
+    /// How long the lines were when they came in.
+    pub raw: u64 = 0
+    pub min_ts: i64 = 0
+    pub max_ts: i64 = 0
+    pub dir_at: u64 = 0
+    pub dir_len: u64 = 0
+    pub dir_raw: u64 = 0
+    pub dir_crc: u32 = 0
+    pub notes_at: u64 = 0
+    pub notes: u64 = 0
+    /// The table it came from, and which of its blocks it is.
+    pub shard: u64 = 0
+    pub gen: u64 = 0
+}
+
+/// Where the parts of a column are in its block, and which of them were read.
+@derive(Copy)
+pub struct Filed {
+    pub values: u64 = 0
+    pub filled: u64 = 0
+    priv has: u8 = 0
+    priv width: u8 = 0
+    /// The place of its values in the directory, or 0 if they are in a frame.
+    priv small: u64 = 0
+    priv codes: Place = Place {}
+    priv dict: Place = Place {}
+    priv counts: Place = Place {}
+    priv holes: Place = Place {}
+    priv loose: Place = Place {}
+}
+
+const HAS_DICT: u8 = 1
+const HAS_CODES: u8 = 2
+const HAS_HOLES: u8 = 4
+const HAS_RANKS: u8 = 8
+
+/// What was read of a block.
+pub struct Opened {
+    pub info: BlockInfo = BlockInfo {}
+    priv dir: Vec<u8> = []
+    priv frames: Vec<Frame> = []
+    /// The frame that was opened last.
+    priv open: Vec<u8> = []
+    priv open_is: u64 = 0
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv zstd: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+    priv unit: i64 = 1
+    priv ts: Place = Place {}
+    pub pools: Vec<Pool> = []
+    priv pool_places: Vec<(Place, u64)> = []
+    priv has_pools: bool = false
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Writing
+
+/// Things that are made once, and used for every block.
+pub struct BlockTools {
+    priv streams: StreamTools = StreamTools {}
+    priv gathered: Vec<Words> = []
+    priv buffer: Vec<u8> = []
+}
+
+/// The lines in the order of their time. Lines of the same time stay in the order they came.
+priv fn time_order(ts: Vec<i64>) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity(ts.len())
+    let sorted = true
+    for i in 0..ts.len() {
+        order.push(i.to_u32())
+        if i > 0 && ts[i] < ts[i - 1] { sorted = false }
+    }
+    if !sorted { order.sort_by { a, b => ts[a.to_u64()].cmp(ts[b.to_u64()]) } }
+    order
+}
+
+priv fn push_place(mut out: Vec<u8>, p: Place) {
+    push_len(mut out, p.frame.to_u64())
+    push_len(mut out, p.at.to_u64())
+    push_len(mut out, p.len.to_u64())
+}
+
+priv fn read_place(b: [u8], mut at: u64) -> Place {
+    let frame = read_len(b, mut at).to_u32()
+    let from = read_len(b, mut at).to_u32()
+    Place { frame, at: from, len: read_len(b, mut at).to_u32() }
+}
+
+/// Copies the codes in the order of time, and counts how many lines have each value.
+@overflow(wrap)
+priv fn gather(from: [u16], order: [u32], mut to: [u16], mut counts: [u64]) -> u64 {
+    let filled: u64 = 0
+    for i in 0..order.len() {
+        let r = order[i].to_u64()
+        let code = if r < from.len() { from[r] } else { 0 }
+        to[i] = code
+        counts[code.to_u64()] = counts[code.to_u64()] + 1
+        if code != 0 { filled += 1 }
+    }
+    filled
+}
+
+/// The largest step of time that all lines share: a second, a millisecond, a microsecond or a nanosecond.
+@overflow(wrap)
+priv fn unit_of(ts: Vec<i64>) -> i64 {
+    let unit: i64 = 1_000_000_000
+    for t in ts { while t % unit != 0 { unit = unit / 1000 } }
+    unit
+}
+
+/// Writes a table as a block.
+pub fn encode_block(t: Table, shard: u64, gen: u64, mut tools: BlockTools) -> (Vec<u8>, BlockInfo) {
+    let n = t.ts.len()
+    let order = time_order(t.ts)
+    let f = Frames { out: Vec.filled(HEAD, 0) }
+    f.out.reserve(t.size / 8 + 4096)
+    tools.streams.pools = []
+    tools.streams.noted.hashes.clear()
+    let dir: Vec<u8> = []
+    let used: u64 = 0
+    let codes: Vec<u16> = Vec.filled(n, 0)
+    for c in 0..t.cols.len() {
+        let values = t.cols[c].dict.len()
+        if values == 0 { continue }
+        let counts: Vec<u64> = Vec.filled(values + 1, 0)
+        let filled = gather(t.cols[c].codes, order, mut codes, mut counts)
+        if filled == 0 { continue }
+        used += 1
+        let one = values == 1 && filled == n
+        let width = code_width(values, one)
+        let record: Vec<u8> = []
+        push_len(mut record, t.cols[c].key.len())
+        record.push_str(t.cols[c].key)
+        record.push(if t.cols[c].split { 1 } else { 0 })
+        record.push(width)
+        push_len(mut record, values)
+        push_len(mut record, filled)
+        // The codes have a frame of their own, because they are read most.
+        tools.buffer.clear()
+        push_codes(mut tools.buffer, codes, width)
+        if tools.buffer.len() > 2048 { f.close() }
+        push_place(mut record, f.add(tools.buffer))
+        if tools.buffer.len() > 2048 { f.close() }
+        push_values(t.cols[c].dict, counts, mut f, mut record, mut tools)
+        if t.cols[c].split { push_holes(t.cols[c], order, codes, counts, mut f, mut record, mut tools) }
+        push_len(mut dir, record.len())
+        dir.push_bytes(record)
+    }
+    f.close()
+    let head: Vec<u8> = []
+    let unit = unit_of(t.ts)
+    let min_ts = t.ts[order[0].to_u64()]
+    let steps: Vec<u64> = Vec.with_capacity(n)
+    let last = min_ts
+    for r in order {
+        steps.push(((t.ts[r.to_u64()] - last) / unit).to_u64())
+        last = t.ts[r.to_u64()]
+    }
+    push_len(mut head, unit.to_u64())
+    tools.buffer.clear()
+    push_numbers(mut tools.buffer, steps)
+    push_place(mut head, f.add(tools.buffer))
+    f.close()
+    push_len(mut head, tools.streams.pools.len())
+    for p in tools.streams.pools {
+        head.push(p.style)
+        push_len(mut head, p.digits)
+        push_len(mut head, p.words.len())
+        let place = if p.style == STYLE_TEXT {
+            tools.buffer.clear()
+            push_words(mut tools.buffer, Words { bytes: p.words.bytes.clone(), ends: p.words.ends.clone() })
+            f.add(tools.buffer)
+        } else { f.add(p.words.bytes) }
+        push_place(mut head, place)
+        f.close()
+    }
+    push_len(mut head, f.table.len())
+    for x in f.table {
+        push_len(mut head, x.len.to_u64())
+        push_len(mut head, x.raw.to_u64())
+        head.push_u32_le(x.crc)
+    }
+    push_len(mut head, used)
+    head.push_bytes(dir)
+
+    let out = std.mem.take(mut f.out)
+    let notes_at = out.len()
+    let notes = push_notes(mut out, tools.streams.noted.hashes)
+    let dir_at = out.len()
+    let zstd = std.compress.zstd.CompressScratch.new()
+    let small: Vec<u8> = []
+    if squeeze(head, mut small, mut zstd) { out.push_bytes(small) } else { out.push_bytes(head) }
+    let info = BlockInfo {
+        len: out.len(), rows: n, raw: t.raw, min_ts, max_ts: last, dir_at, dir_len: out.len() - dir_at, dir_raw: head.len(),
+        dir_crc: std.hash.crc32c(out.view_range(dir_at, out.len())), notes_at, notes, shard, gen
+    }
+    write_head(mut out, info)
+    (move out, info)
+}
+
+/// The values of a column, and how many lines have each. If they are short they go in the directory.
+priv fn push_values(d: Dict, counts: Vec<u64>, mut f: Frames, mut record: Vec<u8>, mut tools: BlockTools) {
+    for code in 1..=d.len() { if counts[code] > 0 { note_words(d.entry(code), mut tools.streams.noted) } }
+    if d.bytes.len() + d.len() * 3 <= SMALL {
+        record.push(1)
+        for code in 1..=d.len() {
+            push_len(mut record, counts[code])
+            push_len(mut record, d.entry(code).len())
+            record.push_bytes(d.entry(code))
+        }
+        return
+    }
+    record.push(0)
+    f.close()
+    tools.buffer.clear()
+    push_words(mut tools.buffer, Words { bytes: d.bytes.clone(), ends: d.ends.clone() })
+    push_place(mut record, f.add(tools.buffer))
+    tools.buffer.clear()
+    push_numbers(mut tools.buffer, counts.view_of()[1..])
+    push_place(mut record, f.add(tools.buffer))
+    f.close()
+}
+
+/// Notes the words of a value, or those that stay the same in a pattern.
+priv fn note_words(entry: [u8], mut noted: Noted) {
+    let at: u64 = 1
+    while next_word(entry, at) is .Some(w) {
+        noted.add(entry[w.from..w.to])
+        at = w.to
+    }
+}
+
+/// What stood in the holes: a stream for each hole of a pattern that many lines have, and the words of all other lines.
+priv fn push_holes(c: Column, order: Vec<u32>, codes: Vec<u16>, counts: Vec<u64>, mut f: Frames, mut record: Vec<u8>, mut tools: BlockTools) {
+    let patterns = c.dict.len()
+    let holes: Vec<u64> = [0]
+    for code in 1..=patterns { holes.push(count_holes(c.dict.entry(code))) }
+    // The lines of each pattern, one pattern after the other.
+    let start: Vec<u64> = Vec.filled(patterns + 2, 0)
+    for code in 1..=patterns { start[code + 1] = start[code] + counts[code] }
+    let next = start.clone()
+    let lines: Vec<u32> = Vec.filled(start[patterns + 1], 0)
+    for i in 0..order.len() {
+        let code = codes[i].to_u64()
+        if code == 0 { continue }
+        lines[next[code]] = order[i]
+        next[code] = next[code] + 1
+    }
+    f.close()
+    let table: Vec<u8> = []
+    let last: u64 = 0
+    let frame: u32 = std.u32.MAX
+    for code in 1..=patterns {
+        if counts[code] < STREAM_ROWS || holes[code] == 0 { continue }
+        while tools.gathered.len() < holes[code] { tools.gathered.push(Words {}) }
+        for h in 0..holes[code] { tools.gathered[h].clear() }
+        for i in start[code]..start[code + 1] {
+            let at = c.vars_at[lines[i].to_u64()].to_u64()
+            for h in 0..holes[code] {
+                let len = read_len(c.vars, mut at)
+                tools.gathered[h].push(c.vars.view_range(at, at + len))
+                at += len
+            }
+        }
+        push_len(mut table, code - last)
+        last = code
+        let h: u64 = 0
+        for b in c.dict.entry(code) {
+            if b < HOLE_UUID { continue }
+            tools.buffer.clear()
+            push_stream(mut tools.buffer, tools.gathered[h], b == HOLE_UUID, mut tools.streams)
+            let p = f.add(tools.buffer)
+            // Streams follow each other, so their lengths say where they are.
+            push_len(mut table, p.len.to_u64() * 2 + (if p.frame != frame { 1 } else { 0 }))
+            if p.frame != frame { push_len(mut table, p.frame.to_u64()) }
+            frame = p.frame
+            h += 1
+        }
+    }
+    f.close()
+    push_place(mut record, f.add(table))
+    let loose: Vec<u8> = []
+    for i in 0..order.len() {
+        let code = codes[i].to_u64()
+        if code == 0 || counts[code] >= STREAM_ROWS || holes[code] == 0 { continue }
+        let from = c.vars_at[order[i].to_u64()].to_u64()
+        let at = from
+        for _ in 0..holes[code] {
+            let len = read_len(c.vars, mut at)
+            let word = c.vars.view_range(at, at + len)
+            if uuid_at(word, 0) { tools.streams.noted.add_uuid(word) } else { tools.streams.noted.add(word) }
+            at += len
+        }
+        loose.push_bytes(c.vars.view_range(from, at))
+    }
+    push_place(mut record, f.add(loose))
+    f.close()
+}
+
+priv fn write_head(mut out: Vec<u8>, i: BlockInfo) {
+    let head: Vec<u8> = []
+    head.push_bytes(MAGIC)
+    head.push_u64_le(i.len)
+    head.push_u64_le(i.rows)
+    head.push_u64_le(i.raw)
+    head.push_u64_le(i.min_ts.to_u64())
+    head.push_u64_le(i.max_ts.to_u64())
+    for x in [i.dir_at, i.dir_len, i.dir_raw, i.notes_at, i.notes, i.shard] { head.push_u32_le(x.to_u32()) }
+    head.push_u32_le(i.dir_crc)
+    head.push_u32_le(0)
+    head.push_u64_le(i.gen)
+    while head.len() < HEAD - 4 { head.push(0) }
+    head.push_u32_le(std.hash.crc32c(head))
+    for k in 0..HEAD { out[k] = head[k] }
+}
+
+/// Reads the head of a block that begins at `at`.
+pub fn read_head(b: [u8], at: u64) -> Option<BlockInfo> {
+    if b.len() < HEAD || !std.bytes.eq(b[..8], MAGIC) || std.hash.crc32c(b[..HEAD - 4]) != std.bytes.load_u32_le(b, HEAD - 4) { return .None }
+    let long = [std.bytes.load_u64_le(b, 8 + k * 8) for k in 0..5u64]
+    let short = [std.bytes.load_u32_le(b, 48 + k * 4).to_u64() for k in 0..6u64]
+    .Some(BlockInfo {
+        at, len: long[0], rows: long[1], raw: long[2], min_ts: long[3].to_i64(), max_ts: long[4].to_i64(),
+        dir_at: short[0], dir_len: short[1], dir_raw: short[2], notes_at: short[3], notes: short[4], shard: short[5],
+        dir_crc: std.bytes.load_u32_le(b, 72), gen: std.bytes.load_u64_le(b, 80)
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Reading
+
+/// Reads the directory of a block. Everything else is read when a question needs it.
+pub fn open_block(info: BlockInfo) -> Table needs { Source } fails { Damaged } {
+    let o = Opened { info }
+    Source.read(info.at + info.dir_at, info.dir_len, mut o.buffer)?
+    if std.hash.crc32c(o.buffer) != info.dir_crc { fail Damaged { what: "The directory of a block is damaged." } }
+    if info.dir_len == info.dir_raw { o.dir = o.buffer.view_of().to_vec() } else {
+        let _ = std.compress.zstd.decompress_with_scratch_into(o.buffer, info.dir_raw, mut o.zstd, mut o.dir) catch { _ => fail Damaged { what: "The directory of a block is damaged." } }
+    }
+    let at: u64 = 0
+    o.unit = read_len(o.dir, mut at).to_i64()
+    o.ts = read_place(o.dir, mut at)
+    for _ in 0..read_len(o.dir, mut at) {
+        let style = o.dir[at]
+        at += 1
+        let digits = read_len(o.dir, mut at)
+        let words = read_len(o.dir, mut at)
+        o.pool_places.push((read_place(o.dir, mut at), words))
+        o.pools.push(Pool { style, digits })
+    }
+    let from = HEAD.to_u32()
+    for _ in 0..read_len(o.dir, mut at) {
+        let len = read_len(o.dir, mut at).to_u32()
+        let raw = read_len(o.dir, mut at).to_u32()
+        o.frames.push(Frame { at: from, len, raw, crc: std.bytes.load_u32_le(o.dir, at) })
+        from += len
+        at += 4
+    }
+    let t = Table { n: info.rows }
+    for _ in 0..read_len(o.dir, mut at) {
+        let size = read_len(o.dir, mut at)
+        let end = at + size
+        let len = read_len(o.dir, mut at)
+        let key = std.text.from_utf8_lossy(o.dir.view_range(at, at + len))
+        at += len
+        let c = Column { key, split: o.dir[at] == 1 }
+        c.file.width = o.dir[at + 1]
+        at += 2
+        c.file.values = read_len(o.dir, mut at)
+        c.file.filled = read_len(o.dir, mut at)
+        c.file.codes = read_place(o.dir, mut at)
+        at += 1
+        if o.dir[at - 1] == 1 {
+            c.file.small = at
+            if c.split { for _ in 0..c.file.values {
+                let _ = read_len(o.dir, mut at)
+                let skip = read_len(o.dir, mut at)
+                at += skip
+            } }
+        } else {
+            c.file.dict = read_place(o.dir, mut at)
+            c.file.counts = read_place(o.dir, mut at)
+        }
+        if c.split {
+            c.file.holes = read_place(o.dir, mut at)
+            c.file.loose = read_place(o.dir, mut at)
+        }
+        t.cols.push(move c)
+        at = end
+    }
+    t.opened = o
+    t
+}
+
+/// The bytes of one place in the block.
+priv fn Opened.fetch(mut o: Opened, p: Place) -> Vec<u8> needs { Source } fails { Damaged } {
+    if p.len == 0 { return [] }
+    let i = p.frame.to_u64()
+    if o.open_is != i + 1 {
+        if i >= o.frames.len() { fail Damaged { what: "A block names a part that isn't there." } }
+        let f = o.frames[i]
+        o.open_is = 0
+        Source.read(o.info.at + f.at.to_u64(), f.len.to_u64(), mut o.buffer)?
+        if !open_frame(o.buffer, f, mut o.zstd, mut o.open) { fail Damaged { what: "A part of a block is damaged." } }
+        o.open_is = i + 1
+    }
+    let from = p.at.to_u64()
+    if from + p.len.to_u64() > o.open.len() { fail Damaged { what: "A block names a part that isn't there." } }
+    // A whole frame can be handed over.
+    if from == 0 && p.len.to_u64() == o.open.len() {
+        o.open_is = 0
+        return std.mem.take(mut o.open)
+    }
+    o.open.view_range(from, from + p.len.to_u64()).to_vec()
+}
+
+@inline
+priv fn Table.lacks(mut t: Table, col: u64, what: u8) -> bool {
+    if t.n == 0 || t.cols[col].file.has & what != 0 { return false }
+    t.cols[col].file.has = t.cols[col].file.has | what
+    true
+}
+
+/// Makes sure that the values of a column are here, with how many lines have each.
+pub fn Table.need_dict(mut t: Table, col: u64) needs { Source } fails { Damaged } {
+    if t.n == 0 {
+        count_codes(mut t.cols[col])
+        return
+    }
+    if !t.lacks(col, HAS_DICT) { return }
+    let file = t.cols[col].file
+    if file.small > 0 {
+        let at = file.small
+        for _ in 0..file.values {
+            t.cols[col].counts.push(read_len(t.opened.dir, mut at).to_u32())
+            let len = read_len(t.opened.dir, mut at)
+            t.cols[col].dict.bytes.push_bytes(t.opened.dir.view_range(at, at + len))
+            t.cols[col].dict.ends.push(t.cols[col].dict.bytes.len().to_u32())
+            at += len
+        }
+        return
+    }
+    let b = t.opened.fetch(file.dict)?
+    let at: u64 = 0
+    let words = read_words(b, mut at, file.values)
+    t.cols[col].dict = Dict { bytes: words.bytes, ends: words.ends }
+    let c = t.opened.fetch(file.counts)?
+    at = 0
+    t.cols[col].counts = [x.to_u32() for x in read_numbers(c, mut at, file.values)]
+}
+
+/// A table in memory gets more lines all the time, so its values are counted when somebody asks.
+@overflow(wrap)
+priv fn count_codes(mut c: Column) {
+    c.counts = Vec.filled(c.dict.len(), 0)
+    for code in c.codes { if code != 0 { c.counts[code.to_u64() - 1] = c.counts[code.to_u64() - 1] + 1 } }
+}
+
+pub fn Table.need_codes(mut t: Table, col: u64) needs { Source } fails { Damaged } {
+    if !t.lacks(col, HAS_CODES) { return }
+    let file = t.cols[col].file
+    let b = t.opened.fetch(file.codes)?
+    let codes: Vec<u16> = Vec.filled(t.n, 0)
+    if b.len() < codes_len(t.n, file.width) { fail Damaged { what: "A column of a block is damaged." } }
+    read_codes(b, file.width, mut codes)
+    t.cols[col].codes = codes
+}
+
+/// Makes sure that it is known where each hole's words are.
+pub fn Table.need_holes(mut t: Table, col: u64) needs { Source } fails { Damaged } {
+    if !t.cols[col].split || !t.lacks(col, HAS_HOLES) { return }
+    t.need_dict(col)?
+    let b = t.opened.fetch(t.cols[col].file.holes)?
+    t.cols[col].first = Vec.filled(t.cols[col].dict.len(), 0)
+    let at: u64 = 0
+    let code: u64 = 0
+    let frame: u32 = 0
+    let from: u32 = 0
+    while at < b.len() {
+        code += read_len(b, mut at)
+        t.cols[col].first[code - 1] = t.cols[col].places.len().to_u32() + 1
+        for _ in 0..count_holes(t.cols[col].dict.entry(code)) {
+            let x = read_len(b, mut at)
+            if x & 1 == 1 {
+                frame = read_len(b, mut at).to_u32()
+                from = 0
+            }
+            let len = (x >> 1).to_u32()
+            t.cols[col].places.push(Place { frame, at: from, len })
+            t.cols[col].streams.push(Stream {})
+            from += len
+        }
+    }
+}
+
+/// Makes sure that the words of one hole are here. `stream` counts from 0.
+pub fn Table.need_stream(mut t: Table, col: u64, code: u64, stream: u64) needs { Source } fails { Damaged } {
+    if t.cols[col].streams[stream].n > 0 { return }
+    let b = t.opened.fetch(t.cols[col].places[stream])?
+    t.cols[col].streams[stream] = read_stream(b, t.cols[col].counts[code - 1].to_u64())
+}
+
+/// Makes sure that it is known which word of a stream belongs to which line, and where the words of other lines are.
+pub fn Table.need_ranks(mut t: Table, col: u64) needs { Source } fails { Damaged } {
+    t.need_codes(col)?
+    t.need_holes(col)?
+    if !t.cols[col].split || !t.lacks(col, HAS_RANKS) { return }
+    t.cols[col].vars = t.opened.fetch(t.cols[col].file.loose)?
+    rank_rows(mut t.cols[col])
+}
+
+@overflow(wrap)
+priv fn rank_rows(mut c: Column) {
+    let n = c.codes.len()
+    let next: Vec<u32> = Vec.filled(c.dict.len() + 1, 0)
+    let loose: Vec<u64> = [0]
+    for code in 1..=c.dict.len() { loose.push(if c.first[code - 1] == 0 { count_holes(c.dict.entry(code)) } else { 0 }) }
+    c.ranks = Vec.filled(n, 0)
+    if c.vars.len() > 0 { c.vars_at = Vec.filled(n, 0) }
+    let at: u64 = 0
+    for r in 0..n {
+        let code = c.codes[r].to_u64()
+        c.ranks[r] = next[code]
+        next[code] = next[code] + 1
+        if loose[code] > 0 {
+            c.vars_at[r] = at.to_u32()
+            for _ in 0..loose[code] {
+                let len = read_len(c.vars, mut at)
+                at += len
+            }
+        }
+    }
+}
+
+/// Makes sure that the ids are here that streams only have a number for.
+pub fn Table.need_pools(mut t: Table) needs { Source } fails { Damaged } {
+    if t.opened.has_pools { return }
+    t.opened.has_pools = true
+    for i in 0..t.opened.pools.len() {
+        let (place, n) = t.opened.pool_places[i]
+        let b = t.opened.fetch(place)?
+        if t.opened.pools[i].style == STYLE_TEXT {
+            let at: u64 = 0
+            let words = read_words(b, mut at, n)
+            t.opened.pools[i].words = Dict { bytes: words.bytes, ends: words.ends }
+        } else {
+            let width = t.opened.pools[i].width()
+            t.opened.pools[i].words = Dict { bytes: b, ends: [((k + 1) * width).to_u32() for k in 0..n] }
+        }
+    }
+}
+
+pub fn Table.need_ts(mut t: Table) needs { Source } fails { Damaged } {
+    if t.ts.len() > 0 { return }
+    let b = t.opened.fetch(t.opened.ts)?
+    let at: u64 = 0
+    let steps = read_numbers(b, mut at, t.n)
+    t.ts = Vec.with_capacity(t.n)
+    let last = t.opened.info.min_ts
+    for s in steps {
+        last += s.to_i64() * t.opened.unit
+        t.ts.push(last)
+    }
+}
+
+/// Makes sure that the value of one line can be written.
+pub fn Table.need_value(mut t: Table, col: u64, row: u64) needs { Source } fails { Damaged } {
+    t.need_dict(col)?
+    t.need_codes(col)?
+    if t.n == 0 || !t.cols[col].split { return }
+    t.need_ranks(col)?
+    let code = t.cols[col].codes[row].to_u64()
+    if code == 0 || t.cols[col].first[code - 1] == 0 { return }
+    let first = t.cols[col].first[code - 1].to_u64() - 1
+    for h in 0..count_holes(t.cols[col].dict.entry(code)) {
+        t.need_stream(col, code, first + h)?
+        if t.cols[col].streams[first + h].needs_pool() { t.need_pools()? }
+    }
+}
+
+/// Writes the value of a line, after `need_value`. Returns what kind it is, or 0 if there is none.
+pub fn Table.write(t: Table, col: u64, row: u64, mut out: std.bytes.Bytes) -> u8 {
+    let c = t.cols[col]
+    if row >= c.codes.len() || c.codes[row] == 0 { return 0 }
+    let code = c.codes[row].to_u64()
+    if t.n == 0 || !c.split || c.first[code - 1] == 0 { return c.write(row, mut out) }
+    let entry = c.dict.entry(code)
+    let s = c.first[code - 1].to_u64() - 1
+    let k = c.ranks[row].to_u64()
+    let done: u64 = 1
+    for i in 1..entry.len() {
+        if entry[i] < HOLE_UUID { continue }
+        out.push_bytes(entry[done..i])
+        c.streams[s].push_word(k, t.opened.pools, mut out)
+        s += 1
+        done = i + 1
+    }
+    out.push_bytes(entry[done..])
+    entry[0]
+}
+
+/// The column with this name, if the block has it.
+pub fn Table.look_up(t: Table, key: str) -> Option<u64> {
+    if t.n == 0 { return t.find(key) }
+    t.cols.find_index({ c => c.key == key })
+}
+
+pub layer Source.Memory(move bytes: Vec<u8>): Source {
+    fn read(at: u64, len: u64, mut into: std.bytes.Bytes) fails { Damaged } {
+        into.clear()
+        if at + len > bytes.len() { fail Damaged { what: "too short" } }
+        into.push_bytes(bytes.view_range(at, at + len))
+    }
+}
+
+priv fn sample_table(n: u64) -> Table {
+    let t = Table.new()
+    let id = std.enc.hex_str(std.hash.blake3("x"))
+    for i in 0..n {
+        t.begin(1_700_000_000_000_000_000 + (if i % 10 == 3 { i - 2 } else { i }).to_i64() * 1_000_000)
+        if i % 7 == 0 { id = std.enc.hex_str(std.hash.blake3("$i")) }
+        t.put(COL_MESSAGE, TAG_STR, if i % 100 == 99 { "a rare line ${"z".repeat(i / 100 % 20)} number $i" } else if i % 3 == 0 { "GET /product/${i * 31 % 9000} took ${i % 50}.${i % 9 + 1}ms for 10.0.${i % 4}.${i % 200}" } else { "trace ${id[..32]} user ${std.hash.mix64(i / 5)} done" })
+        t.put(COL_STATUS, TAG_STR, if i % 50 == 0 { "error" } else { "info" })
+        let c = t.column(COL_STATUS, "@http.status_code")
+        if i % 3 == 0 { t.put(c, TAG_NUM, if i % 50 == 0 { "500" } else { "200" }) }
+        let d = t.column(c, "@user.name")
+        t.put(d, TAG_STR, "name${i % 5000}")
+        t.raw += 100
+    }
+    t
+}
+
+test "a block gives back every line, in the order of time" {
+    let t = sample_table(7_000)
+    let (bytes, info) = encode_block(t, 3, 9, mut BlockTools {})
+    let .Some(head) = read_head(bytes, 0) else { return }
+    assert head.rows == 7_000 && head.len == bytes.len() && head.shard == 3 && head.gen == 9 && head.raw == 700_000 && head.min_ts == info.min_ts && head.max_ts == info.max_ts
+    assert head.dir_crc == info.dir_crc && head.notes == info.notes && bytes.len() < 200_000
+    provide { Source.Memory(bytes.clone()) } {
+        let b = open_block(head)?
+        assert b.cols.len() == 4 && b.rows() == 7_000
+        b.need_ts()?
+        let order = time_order(t.ts)
+        let wrong: u64 = 0
+        let was = std.bytes.Bytes.new()
+        let is_ = std.bytes.Bytes.new()
+        for row in 0..7_000u64 {
+            let old = order[row].to_u64()
+            if b.ts[row] != t.ts[old] { wrong += 1 }
+            for key in ["message", "status", "@http.status_code", "@user.name"] {
+                let i = t.find(key) ?? 99
+                let j = b.look_up(key) ?? 99
+                was.clear()
+                is_.clear()
+                let kind = t.cols[i].write(old, mut was)
+                b.need_value(j, row)?
+                if b.write(j, row, mut is_) != kind || !std.bytes.eq(was, is_) { wrong += 1 }
+            }
+        }
+        assert wrong == 0
+        let s = b.look_up("status") ?? 99
+        assert b.cols[s].counts == [140, 6_860] && b.look_up("nothing").is_none()
+    }
+}
+
+test "a damaged block is noticed" {
+    let (bytes, info) = encode_block(sample_table(500), 0, 1, mut BlockTools {})
+    let bad = bytes.clone()
+    bad[info.dir_at + 5] = bad[info.dir_at + 5] ^ 1
+    provide { Source.Memory(bad) } {
+        let r: Option<Table> = try open_block(info)
+        assert r.is_none()
+    }
+    let head = bytes.clone()
+    head[20] = head[20] ^ 1
+    assert read_head(head, 0).is_none() && read_head(bytes, 0).is_some()
+}

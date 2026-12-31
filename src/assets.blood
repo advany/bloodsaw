@@ -1,0 +1,4 @@
+namespace bloodsaw
+pub struct Asset { pub kind: str, pub zipped: bool, pub bytes: Vec<u8> }
+pub const ASSETS: str = "dev"
+pub fn asset(_name: str) -> Option<Asset> { .None }
