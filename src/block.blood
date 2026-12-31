@@ -24,17 +24,23 @@ pub service Source {
 
 priv fn open_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.open(path, .Read)? }
 
+priv fn read_all_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Damaged } {
+    into.clear()
+    while into.len() < len {
+        let n = std.sys.Fs.read_at(fd, at + into.len(), len - into.len(), mut into) catch { e => fail Damaged { what: "${e.path}: ${std.text.show(e.kind)}" } }
+        if n == 0 { fail Damaged { what: "A file ends too early." } }
+    }
+}
+
 pub layer Source.File(move path: str): Source needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd: std.os.Fd = open_file(path)?
     defer std.sys.Fs.close_quiet(move fd)
+    fn read(at: u64, len: u64, mut into: std.bytes.Bytes) fails { Damaged } { read_all_at(fd, at, len, mut into)? }
+}
 
-    fn read(at: u64, len: u64, mut into: std.bytes.Bytes) fails { Damaged } {
-        into.clear()
-        while into.len() < len {
-            let n = std.sys.Fs.read_at(fd, at + into.len(), len - into.len(), mut into) catch { e => fail Damaged { what: "${e.path}: ${std.text.show(e.kind)}" } }
-            if n == 0 { fail Damaged { what: "A file ends too early." } }
-        }
-    }
+/// A file that somebody else opened, and closes.
+pub layer Source.Shared(fd: std.os.Fd): Source needs { std.sys.Fs } {
+    fn read(at: u64, len: u64, mut into: std.bytes.Bytes) fails { Damaged } { read_all_at(fd, at, len, mut into)? }
 }
 
 /// For a table that is in memory, and needs nothing from a file.
@@ -100,6 +106,16 @@ pub struct Opened {
     pub pools: Vec<Pool> = []
     priv pool_places: Vec<(Place, u64)> = []
     priv has_pools: bool = false
+    priv spare: Vec<Vec<u16>> = []
+}
+
+/// Buffers for reading a block, to use them again for the next one.
+pub struct ReadTools {
+    priv open: Vec<u8> = []
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv dir: Vec<u8> = []
+    priv zstd: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+    priv codes: Vec<Vec<u16>> = []
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -379,12 +395,25 @@ pub fn read_head(b: [u8], at: u64) -> Option<BlockInfo> {
 // ---------------------------------------------------------------------------------------------------------
 // Reading
 
+pub fn open_block(info: BlockInfo) -> Table needs { Source } fails { Damaged } { open_block_with(info, mut ReadTools {})? }
+
+/// Gives the buffers back that came with `open_block_with`, and those of the columns.
+pub fn Table.close_block(mut t: Table, mut tools: ReadTools) {
+    tools.open = std.mem.take(mut t.opened.open)
+    tools.dir = std.mem.take(mut t.opened.dir)
+    tools.buffer = std.mem.replace(mut t.opened.buffer, std.bytes.Bytes.new())
+    tools.zstd = std.mem.replace(mut t.opened.zstd, std.compress.zstd.DecompressScratch.new())
+    tools.codes = std.mem.take(mut t.opened.spare)
+    for i in 0..t.cols.len() { if t.cols[i].codes.len() > 0 && tools.codes.len() < 8 { tools.codes.push(std.mem.take(mut t.cols[i].codes)) } }
+}
+
 /// Reads the directory of a block. Everything else is read when a question needs it.
-pub fn open_block(info: BlockInfo) -> Table needs { Source } fails { Damaged } {
-    let o = Opened { info }
+pub fn open_block_with(info: BlockInfo, mut tools: ReadTools) -> Table needs { Source } fails { Damaged } {
+    let o = Opened { info, open: std.mem.take(mut tools.open), dir: std.mem.take(mut tools.dir), buffer: std.mem.replace(mut tools.buffer, std.bytes.Bytes.new()), zstd: std.mem.replace(mut tools.zstd, std.compress.zstd.DecompressScratch.new()), spare: std.mem.take(mut tools.codes) }
+    o.dir.clear()
     Source.read(info.at + info.dir_at, info.dir_len, mut o.buffer)?
     if std.hash.crc32c(o.buffer) != info.dir_crc { fail Damaged { what: "The directory of a block is damaged." } }
-    if info.dir_len == info.dir_raw { o.dir = o.buffer.view_of().to_vec() } else {
+    if info.dir_len == info.dir_raw { o.dir.push_bytes(o.buffer) } else {
         let _ = std.compress.zstd.decompress_with_scratch_into(o.buffer, info.dir_raw, mut o.zstd, mut o.dir) catch { _ => fail Damaged { what: "The directory of a block is damaged." } }
     }
     let at: u64 = 0
@@ -517,7 +546,9 @@ pub fn Table.need_codes(mut t: Table, col: u64) needs { Source } fails { Damaged
     if !t.lacks(col, HAS_CODES) { return }
     let file = t.cols[col].file
     let b = t.opened.fetch(file.codes)?
-    let codes: Vec<u16> = Vec.filled(t.n, 0)
+    // Nearly all blocks have the same number of lines, so the list of another one fits.
+    let codes = t.opened.spare.pop() ?? []
+    if codes.len() != t.n { codes = Vec.filled(t.n, 0) }
     if b.len() < codes_len(t.n, file.width) { fail Damaged { what: "A column of a block is damaged." } }
     read_codes(b, file.width, mut codes)
     t.cols[col].codes = codes
@@ -559,16 +590,16 @@ pub fn Table.need_stream(mut t: Table, col: u64, code: u64, stream: u64) needs {
 
 /// Marks the lines of a pattern that have a word in one of its holes, or a word that passes a test. Without lines there is
 /// no stream, so this is only for blocks. The stream isn't unpacked for it, because most don't have the word.
-pub fn Table.find_in_stream(mut t: Table, col: u64, code: u64, stream: u64, word: [u8], loose: bool, mut hits: Bits) -> bool needs { Source } fails { Damaged } {
+pub fn Table.find_in_stream(mut t: Table, col: u64, code: u64, stream: u64, word: [u8], loose: bool, mut memo: Vec<Asked>, mut hits: Bits) -> bool needs { Source } fails { Damaged } {
     let lines = t.cols[col].counts[code - 1].to_u64()
     t.open_stream(col, stream, lines)?
-    find_in(t.opened.bytes_at(t.cols[col].places[stream]), lines, word, loose, t.opened.pools, mut hits)
+    find_in(t.opened.bytes_at(t.cols[col].places[stream]), lines, word, loose, t.opened.pools, mut memo, mut hits)
 }
 
-pub fn Table.test_in_stream(mut t: Table, col: u64, code: u64, stream: u64, start: [u8], mut hits: Bits, good: [u8] -> bool from { good }) -> bool needs { Source } fails { Damaged } {
+pub fn Table.test_in_stream(mut t: Table, col: u64, code: u64, stream: u64, start: [u8], mut memo: Vec<Asked>, mut hits: Bits, good: [u8] -> bool from { good }) -> bool needs { Source } fails { Damaged } {
     let lines = t.cols[col].counts[code - 1].to_u64()
     t.open_stream(col, stream, lines)?
-    test_in(t.opened.bytes_at(t.cols[col].places[stream]), lines, start, t.opened.pools, mut hits, good)
+    test_in(t.opened.bytes_at(t.cols[col].places[stream]), lines, start, t.opened.pools, mut memo, mut hits, good)
 }
 
 priv fn Table.open_stream(mut t: Table, col: u64, stream: u64, lines: u64) needs { Source } fails { Damaged } {
@@ -625,6 +656,7 @@ pub fn Table.need_pools(mut t: Table) needs { Source } fails { Damaged } {
         } else {
             let width = t.opened.pools[i].width()
             t.opened.pools[i].words = Dict { bytes: b, ends: [((k + 1) * width).to_u32() for k in 0..n] }
+            t.opened.pools[i].measure()
         }
     }
 }

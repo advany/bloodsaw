@@ -28,7 +28,14 @@ pub struct Cut {
     pub by: Vec<str> = []
     pub step: i64 = 0
     pub measures: Vec<Measure> = []
+    /// With one field and no step: only so many groups are wanted, and which come first. 0 for all of them.
+    pub most: u64 = 0
+    pub first: First = First {}
 }
+
+/// Which groups come first: those with the most lines, or by a measure, or by their name.
+@derive(Copy)
+pub struct First { pub measure: Option<u64> = .None, pub down: bool = true, pub by_name: bool = false }
 
 /// Says which line it is. A line keeps this from the moment it came in.
 @derive(Copy, Eq)
@@ -72,6 +79,8 @@ pub struct Answer {
     pub skipped: u64 = 0
     pub lines: Vec<Line> = []
     pub cuts: Vec<Vec<Group>> = []
+    /// How many groups each cut really has.
+    pub different: Vec<u64> = []
     pub patterns: Vec<Pattern> = []
     /// Lines without a message, which have no pattern.
     pub silent: u64 = 0
@@ -148,6 +157,7 @@ pub struct State {
     patterns: PatternState = PatternState {}
     failed: Option<str> = .None
     broken: Vec<(BlockRef, str)> = []
+    tools: ReadTools = ReadTools {}
 }
 
 priv fn Question.new_state(q: Question) -> State {
@@ -155,6 +165,9 @@ priv fn Question.new_state(q: Question) -> State {
     for c in q.cuts { s.cuts.push(CutState { tallies: [Tally.new(m) for m in c.measures] }) }
     s
 }
+
+/// Only how many lines there are, in total or in steps of time.
+priv fn Question.only_counts(q: Question) -> bool { q.lines == 0 && !q.patterns && !q.cuts.any({ c => c.by.len() > 0 || c.measures.len() > 0 }) }
 
 /// Only lines, so it can stop as soon as it has the newest ones.
 priv fn Question.is_short(q: Question) -> bool { q.lines > 0 && !q.total && q.cuts.len() == 0 && !q.patterns }
@@ -166,6 +179,15 @@ priv fn Question.is_short(q: Question) -> bool { q.lines > 0 && !q.total && q.cu
 priv fn Question.visit(q: Question, mut t: Table, mut s: State, shard: u64, gen: u64, block: Option<BlockRef>) needs { Source } fails { Damaged, NoAnswer } {
     let n = t.rows()
     if n == 0 { return }
+    if t.n > 0 && q.only_counts() && t.opened.info.min_ts >= q.from && t.opened.info.max_ts < q.to && !q.cuts.any({ c => one_step(t, c.step) is .None }) {
+        if t.quick_count(q.filter)? is .Some(count) {
+            if count == 0 { return }
+            s.total += count
+            let none: Vec<(u8, str)> = []
+            for i in 0..q.cuts.len() { s.cuts[i].count(one_step(t, q.cuts[i].step) ?? 0, none, count)? }
+            return
+        }
+    }
     let chosen = t.select(q.filter)?
     let rows = t.in_time(move chosen, q.from, q.to)?
     let count = rows.count(n)
@@ -265,7 +287,11 @@ priv fn CutState.group(mut s: CutState, at: i64, keys: Vec<(u8, str)>) -> u64 fa
         push_len(mut b, text.len())
         b.push_str(text)
     }
-    let g = s.keys.intern(b).to_u64() - 1
+    s.group_named(b)?
+}
+
+priv fn CutState.group_named(mut s: CutState, name: [u8]) -> u64 fails { NoAnswer } {
+    let g = s.keys.intern(name).to_u64() - 1
     if g >= s.counts.len() {
         if g >= MOST_GROUPS { fail NoAnswer { why: "There are more than a million different groups. Group by fewer fields, or by a field with fewer values" } }
         s.counts.push(0)
@@ -279,10 +305,13 @@ priv fn CutState.count(mut s: CutState, at: i64, keys: Vec<(u8, str)>, n: u64) f
     s.counts[g] += n
 }
 
+@inline
+priv fn is_list(entry: [u8]) -> bool { entry[0] == TAG_JSON && entry.len() > 1 && entry[1] == '[' }
+
 /// The values in a list, each once, or the value itself.
 priv fn values_in(entry: [u8]) -> Vec<(u8, str)> {
     let text = entry[1..]
-    if entry[0] != TAG_JSON || text.len() == 0 || text[0] != '[' { return [(entry[0], std.text.from_utf8_lossy(text))] }
+    if !is_list(entry) { return [(entry[0], std.text.from_utf8_lossy(text))] }
     let out: Vec<(u8, str)> = []
     let _ = any_in_json(text, [], { tag, x =>
         let v = (tag, std.text.from_utf8_lossy(x))
@@ -406,8 +435,30 @@ priv fn Question.cut(_q: Question, c: Cut, mut t: Table, sel: Vec<u32>, mut s: C
         t.measure(m, sel, local, mut one)?
         tallies.push(move one)
     }
+    let name: Vec<u8> = []
     for i in 0..groups.len() {
         if counts[i] == 0 { continue }
+        // Mostly every field has one value. Then its bytes are the name of the group already.
+        name.clear()
+        name.push_u64_le(steps[groups[i][0].to_u64()].to_u64())
+        let plain = true
+        for k in 0..lanes.len() {
+            let code = groups[i][k + 1].to_u64()
+            if code == 0 || is_list(lanes[k].entries.entry(code)) {
+                plain = false
+                break
+            }
+            let entry = lanes[k].entries.entry(code)
+            name.push(entry[0])
+            push_len(mut name, entry.len() - 1)
+            name.push_bytes(entry[1..])
+        }
+        if plain {
+            let g = s.group_named(name)?
+            s.counts[g] += counts[i]
+            for m in 0..tallies.len() { s.tallies[m].absorb(g, tallies[m], i) }
+            continue
+        }
         let row = groups[i].clone()
         // Every value of a list is a group of its own, so one row can be several groups.
         let keys: Vec<Vec<(u8, str)>> = [[]]
@@ -762,23 +813,54 @@ pub fn Question.visit_table(q: Question, mut t: Table, mut s: State, shard: u64,
     }
 }
 
+/// Files that stay open while a question is answered, because it can be about thousands of blocks in a few files.
+priv linear struct OpenFiles { names: Vec<(i64, u64)>, fds: Vec<std.os.Fd> }
+
+const MOST_FILES: u64 = 32
+
+priv fn open_files(blocks: Vec<BlockRef>, short: bool) -> OpenFiles needs { Store, std.sys.Fs } {
+    let names: Vec<(i64, u64)> = []
+    let fds: Vec<std.os.Fd> = Vec.new_linear()
+    // A question for the newest lines mostly needs only the first few blocks.
+    for b in blocks.view_of()[..if short { std.num.min(blocks.len(), 40) } else { blocks.len() }] {
+        if names.len() >= MOST_FILES { break }
+        if names.contains((b.day, b.info.shard)) { continue }
+        let file: Option<std.os.Fd> = try std.sys.Fs.open(Store.path_of(b), .Read)
+        // If it can't be opened, reading the block says what is wrong with it.
+        let .Some(fd) = move file else { break }
+        names.push((b.day, b.info.shard))
+        fds.push_linear(move fd)
+    }
+    OpenFiles { names, fds }
+}
+
+priv fn close_files(move f: OpenFiles) needs { std.sys.Fs } {
+    let OpenFiles { names: _, fds } = move f
+    fds.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+}
+
 /// Works through one block of a file.
-priv fn Question.read_block(q: Question, b: BlockRef, mut s: State) needs { Store, std.sys.Fs } {
+priv fn Question.read_block(q: Question, b: BlockRef, files: OpenFiles, mut s: State) needs { Store, std.sys.Fs } {
     try {
-        provide { Source.File(Store.path_of(b)) } {
-            if !b.may_have(q.filter)? {
-                s.skipped += 1
-                return
-            }
-            let t = open_block(b.info)?
-            q.visit(mut t, mut s, b.info.shard, b.info.gen, .Some(b))?
-        }
+        if files.names.find_index({ n => n.0 == b.day && n.1 == b.info.shard }) is .Some(k) {
+            provide { Source.Shared(files.fds.view_linear()[k]) } { q.look_into(b, mut s)? }
+        } else { provide { Source.File(Store.path_of(b)) } { q.look_into(b, mut s)? } }
     } catch {
         // A day that was just forgotten has no file any more.
         std.sys.IoError { path, kind } => if !(kind is .NotFound) { s.broken.push((b, "$path: ${std.text.show(kind)}.")) }
         Damaged { what } => s.broken.push((b, what.clone()))
         NoAnswer { why } => s.failed = .Some(why.clone())
     }
+}
+
+priv fn Question.look_into(q: Question, b: BlockRef, mut s: State) needs { Source } fails { Damaged, NoAnswer } {
+    if !b.may_have(q.filter)? {
+        s.skipped += 1
+        return
+    }
+    let t = open_block_with(b.info, mut s.tools)?
+    q.visit(mut t, mut s, b.info.shard, b.info.gen, .Some(b))?
+    t.close_block(mut s.tools)
 }
 
 /// Answers a question, on as many threads as there are. Damaged blocks are left out, and the answer says so.
@@ -836,6 +918,7 @@ priv fn answer_without(q: Question, bad: Vec<(BlockRef, str)>) -> Answer needs {
     let edge = std.sync.Atomic.new<i64>(if q.newest { std.i64.MIN } else { std.i64.MAX })
     if state.picks.len() >= q.lines && q.lines > 0 { edge.store(state.picks[q.lines - 1].id.ts, .Relaxed) }
     let turn = std.sync.Atomic.new<u64>(0)
+    let files = open_files(blocks, short)
     let cold = std.tasks.run_workers(std.num.clamp(blocks.len(), 1, width), { _ =>
         let s = q.new_state()
         loop {
@@ -845,7 +928,7 @@ priv fn answer_without(q: Question, bad: Vec<(BlockRef, str)>) -> Answer needs {
                 let far = edge.load(.Relaxed)
                 if if q.newest { blocks[i].info.max_ts < far } else { blocks[i].info.min_ts > far } { break }
             }
-            q.read_block(blocks[i], mut s)
+            q.read_block(blocks[i], files, mut s)
             if q.lines > 0 && s.picks.len() >= q.lines {
                 let ts = s.picks[q.lines - 1].id.ts
                 let far = edge.load(.Relaxed)
@@ -855,6 +938,7 @@ priv fn answer_without(q: Question, bad: Vec<(BlockRef, str)>) -> Answer needs {
         }
         s
     })
+    close_files(move files)
     for s in move cold { q.merge(mut state, s) }
     if state.failed is .Some(why) { fail NoAnswer { why: why.clone() } }
     if state.broken.len() > 0 { fail Broken { blocks: state.broken.clone() } }
@@ -862,7 +946,10 @@ priv fn answer_without(q: Question, bad: Vec<(BlockRef, str)>) -> Answer needs {
     a.skipped = state.skipped
     let picks = std.mem.take(mut state.picks)
     a.lines = read_picks(move picks)?
-    for i in 0..q.cuts.len() { a.cuts.push(finish_cut(q.cuts[i], state.cuts[i])) }
+    for i in 0..q.cuts.len() {
+        a.different.push(state.cuts[i].counts.len())
+        a.cuts.push(finish_cut(q.cuts[i], state.cuts[i]))
+    }
     if q.patterns {
         a.silent = state.patterns.silent
         a.patterns = join_patterns(state.patterns, q.step)
@@ -894,23 +981,46 @@ priv fn Question.merge(q: Question, mut into: State, s: State) {
 
 /// The groups of a cut, the largest first. With steps of time, they are in the order of time.
 priv fn finish_cut(c: Cut, s: CutState) -> Vec<Group> {
-    let out: Vec<Group> = []
-    for i in 0..s.counts.len() {
-        let b = s.keys.entry(i + 1)
-        let g = Group { at: std.bytes.load_u64_le(b, 0).to_i64() * std.num.max(c.step, 1), count: s.counts[i] }
-        let at: u64 = 8
-        while at < b.len() {
-            let tag = b[at]
-            at += 1
-            let len = read_len(b, mut at)
-            g.keys.push((tag, std.text.from_utf8_lossy(b[at..at + len])))
-            at += len
-        }
-        for m in 0..c.measures.len() { g.values.push(s.tallies[m].result(i, c.measures[m].share)) }
-        out.push(move g)
-    }
+    if c.most > 0 && c.step == 0 && c.by.len() == 1 && s.counts.len() > c.most { return [group_at(c, s, i) for i in first_groups(c, s)] }
+    let out: Vec<Group> = [group_at(c, s, i) for i in 0..s.counts.len()]
     out.sort_by { a, b => a.at.cmp(b.at).then(b.count.cmp(a.count)).then(cmp_keys(a.keys, b.keys)) }
     out
+}
+
+priv fn group_at(c: Cut, s: CutState, i: u64) -> Group {
+    let b = s.keys.entry(i + 1)
+    let g = Group { at: std.bytes.load_u64_le(b, 0).to_i64() * std.num.max(c.step, 1), count: s.counts[i] }
+    let at: u64 = 8
+    while at < b.len() {
+        let tag = b[at]
+        at += 1
+        let len = read_len(b, mut at)
+        g.keys.push((tag, std.text.from_utf8_lossy(b[at..at + len])))
+        at += len
+    }
+    for m in 0..c.measures.len() { g.values.push(s.tallies[m].result(i, c.measures[m].share)) }
+    g
+}
+
+/// The places of the groups that come first, in order. There can be a million, and mostly ten are wanted.
+priv fn first_groups(c: Cut, s: CutState) -> Vec<u64> {
+    let n = s.counts.len()
+    let weights: Vec<f64> = if c.first.measure is .Some(m) { [s.tallies[m].result(i, c.measures[m].share) ?? 0.0 for i in 0..n] } else { [k.to_f64() for k in s.counts] }
+    let best: Vec<u64> = []
+    for i in 0..n {
+        best.insert_top_k(i, c.most, { a, b =>
+            let names = name_in(s.keys.entry(a + 1)).cmp(name_in(s.keys.entry(b + 1)))
+            if c.first.by_name { names == (if c.first.down { Ordering.Greater } else { Ordering.Less }) } else if weights[a] != weights[b] { (weights[a] > weights[b]) == c.first.down } else if s.counts[a] != s.counts[b] { s.counts[a] > s.counts[b] } else { names == .Less }
+        })
+    }
+    best
+}
+
+/// The value in the key of a group with one field.
+priv fn name_in(key: [u8]) -> [u8] from { key } {
+    let at: u64 = 9
+    let _ = read_len(key, mut at)
+    key[at..]
 }
 
 priv fn cmp_keys(a: Vec<(u8, str)>, b: Vec<(u8, str)>) -> Ordering {

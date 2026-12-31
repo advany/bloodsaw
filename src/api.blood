@@ -287,13 +287,23 @@ priv fn aggregate(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sy
     let first = Cut { by: by.clone() }
     for (m, step) in wants { if step == 0 && m is .Some(x) { first.measures.push(x.clone()) } }
     for (m, _, _) in sorts { if m is .Some(x) { first.measures.push(x.clone()) } }
+    if by.len() == 1 {
+        first.most = limits[0]
+        first.first = First { measure: if sorts[0].0 is .Some(_) { .Some(first.measures.len() - 1) } else { .None }, down: sorts[0].1, by_name: sorts[0].2 }
+    }
     q.cuts.push(move first)
     for (m, step) in wants { if step > 0 { q.cuts.push(Cut { by: by.clone(), step, measures: if m is .Some(x) { [x.clone()] } else { [] } }) } }
     let a = answer(q)?
-    let groups = a.cuts[0].clone()
     let totals: u64 = 0
     for (m, step) in wants { if step == 0 && m is .Some(_) { totals += 1 } }
-    let kept = choose_groups(groups, limits, sorts, totals, 0)
+    let kept = choose_groups(a.cuts[0], limits, sorts, totals, 0)
+    // Where the steps of each group are, in every timeseries.
+    let series_of: Vec<Map<str, Vec<u64>>> = []
+    for i in 1..a.cuts.len() {
+        let places: Map<str, Vec<u64>> = Map.new()
+        for k in 0..a.cuts[i].len() { let _ = places.update_or_insert(name_of(a.cuts[i][k].keys), { => [k] }, { mut l => l.push(k) }) }
+        series_of.push(move places)
+    }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"meta\":{\"status\":\"done\",\"elapsed\":${(std.perf.now_ns() - t0) / 1_000_000}${warnings(a)}},\"data\":{\"buckets\":[")
     for i in 0..kept.len() {
@@ -322,8 +332,8 @@ priv fn aggregate(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sy
             }
             out.push_byte('[')
             let n: u64 = 0
-            for x in a.cuts[series] {
-                if x.keys != g.keys { continue }
+            for k in series_of[series - 1].lookup(name_of(g.keys)) ?? [] {
+                let x = a.cuts[series][k].clone()
                 if n > 0 { out.push_byte(',') }
                 n += 1
                 out.push_str("{\"time\":\"${show_time(x.at)}\",\"value\":")
@@ -340,6 +350,13 @@ priv fn aggregate(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sy
 }
 
 priv fn push_result(mut out: std.bytes.Bytes, x: Option<f64>) { if x is .Some(v) { out.push_str(show_f64(v)) } else { out.push_str("null") } }
+
+/// The values of a group as one text.
+priv fn name_of(keys: Vec<(u8, str)>) -> str {
+    let out = ""
+    for (tag, text) in keys { out.push("$tag ${text.len()} $text") }
+    out
+}
 
 /// The first groups by each field in turn: ten services, and of each of them ten hosts.
 priv fn choose_groups(groups: Vec<Group>, limits: Vec<u64>, sorts: Vec<(Option<Measure>, bool, bool)>, totals: u64, depth: u64) -> Vec<Group> {
@@ -398,7 +415,7 @@ priv fn view(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sys.Fs,
         let e = list
         while e.next_elem()? is .Some(x) { facets.push(x.as_str()?) }
     }
-    for f in facets { q.cuts.push(Cut { by: [f.clone()] }) }
+    for f in facets { q.cuts.push(Cut { by: [f.clone()], most: 50 }) }
     if c.opt_field("patterns")? is .Some(x) && x.as_bool()? {
         q.patterns = true
         q.step = step
@@ -420,13 +437,13 @@ priv fn view(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sys.Fs,
     out.push_str("],\"facets\":[")
     for i in 0..facets.len() {
         if i > 0 { out.push_byte(',') }
-        let groups = a.cuts[first + i].clone()
-        out.push_str("{\"field\":${std.json.encode(facets[i])},\"different\":${groups.len()},\"values\":[")
-        for k in 0..std.num.min(groups.len(), 50) {
+        out.push_str("{\"field\":${std.json.encode(facets[i])},\"different\":${a.different[first + i]},\"values\":[")
+        for k in 0..std.num.min(a.cuts[first + i].len(), 50) {
+            let g = a.cuts[first + i][k].clone()
             if k > 0 { out.push_byte(',') }
             out.push_str("[")
-            push_value(mut out, groups[k].keys[0].0, groups[k].keys[0].1)
-            out.push_str(",${groups[k].count}]")
+            push_value(mut out, g.keys[0].0, g.keys[0].1)
+            out.push_str(",${g.count}]")
         }
         out.push_str("]}")
     }

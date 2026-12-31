@@ -178,6 +178,7 @@ priv fn count_logs(c: std.json.Cursor, now: i64) -> str needs { Store, std.sys.F
     let kind = text_or(c, "calculate", "")?
     if kind.len() > 0 && read_measure(kind, text_or(c, "field", "")?)? is .Some(m) { cut.measures.push(m.clone()) }
     let limit = std.num.clamp(number_or(c, "limit", 50)?, 1, 1000)
+    cut.most = limit
     q.cuts.push(cut.clone())
     let a = answer(q)?
     let rows = a.cuts[0].clone()
@@ -196,7 +197,7 @@ priv fn count_logs(c: std.json.Cursor, now: i64) -> str needs { Store, std.sys.F
         for v in g.values { cells.push(if v is .Some(x) { show_f64(x) } else { "" }) }
         out.push("\n${std.text.join(cells, " | ")}")
     }
-    if rows.len() > limit { out.push("\n(${with_commas(rows.len() - limit)} more rows)") }
+    if a.different[0] > limit { out.push("\n(${with_commas(a.different[0] - limit)} more rows)") }
     out.push(say_warning(a))
     out
 }

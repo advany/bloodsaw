@@ -39,13 +39,21 @@ def lines_of(path):
     else:
         for f in path.split(','): yield from (l.rstrip('\r\n') for l in (gzip.open(f, 'rt', encoding='utf8') if f.endswith('.gz') else open(f, encoding='utf8', errors='replace', newline='\n')))
 
+def for_elastic(line):
+    """Elasticsearch can't keep a field that is sometimes a text and sometimes an object. ClickBench gives the texts another name, and so do we."""
+    d = json.loads(line); record = d.get('commit', {}).get('record') or {}
+    if isinstance(record.get('subject'), str): record['subject'] = {'value': record['subject']}
+    embed = record.get('embed')
+    if isinstance(embed, dict) and isinstance(embed.get('images'), dict) and 'data' in embed['images']: embed['images']['data'] = {'value': embed['images']['data']}
+    return json.dumps({'@timestamp': d['time_us'] // 1000, **d}, ensure_ascii=False, separators=(',', ':'))
+
 def cut(job):
     n, data, chunk, out = job; dumps = lambda o: json.dumps(o, ensure_ascii=False, separators=(',', ':'))
     if data == 'bluesky': docs = chunk
     else: docs = [globals()[data](l) for l in chunk]
     rows = docs if data == 'bluesky' else [dumps(d) for d in docs]
     open(f'{out}/lines/{n:05d}', 'w').write('\n'.join(rows) + '\n')
-    open(f'{out}/bulk/{n:05d}', 'w').write(''.join('{"create":{}}\n' + (r if data != 'bluesky' else '{"@timestamp":' + str(json.loads(r)['time_us'] // 1000) + ',' + r[1:]) + '\n' for r in rows))
+    open(f'{out}/bulk/{n:05d}', 'w').write(''.join('{"create":{}}\n' + (r if data != 'bluesky' else for_elastic(r)) + '\n' for r in rows))
     if data == 'hdfs':
         # Loki wants the lines of a stream in the order of time, so every connection has streams of its own.
         streams = {}
