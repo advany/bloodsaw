@@ -2,6 +2,8 @@
 namespace bloodsaw
 
 pub const SECOND: i64 = 1_000_000_000
+/// Nanoseconds since 1970 fit until 2262. A date after this one is a mistake, or a way to write "never".
+const LAST_YEAR: i64 = 2200
 
 /// A time, and where the text goes on after it.
 @derive(Copy)
@@ -94,7 +96,7 @@ pub fn time_at(s: [u8], from: u64, now: i64) -> Option<Found> {
     if year >= 1970 && (s[from + 4] == '-' || s[from + 4] == '/' || s[from + 4] == '.') && s[from + 7] == s[from + 4] {
         let month = digits(s, from + 5, 2)
         let day = digits(s, from + 8, 2)
-        if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+        if year > LAST_YEAR || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
         let start = days_from(year, month, day) * 86_400 * SECOND
         if from + 10 >= s.len() || s[from + 10] != 'T' && s[from + 10] != ' ' && s[from + 10] != 't' { return .Some(Found { ts: start, end: from + 10 }) }
         let .Some(clock) = clock_at(s, from + 11) else { return .Some(Found { ts: start, end: from + 10 }) }
@@ -123,7 +125,7 @@ pub fn time_at(s: [u8], from: u64, now: i64) -> Option<Found> {
         let month = month_at(s, from + 3)
         let day = digits(s, from, 2)
         let y = digits(s, from + 7, 4)
-        if day < 1 || day > 31 || y < 1970 { return .None }
+        if day < 1 || day > 31 || y < 1970 || y > LAST_YEAR { return .None }
         let .Some(clock) = clock_at(s, from + 12) else { return .None }
         let zone = zone_at(s, clock.end)
         return .Some(Found { ts: days_from(y, month, day) * 86_400 * SECOND + clock.ts - zone.ts, end: zone.end })
@@ -137,7 +139,7 @@ pub fn time_at(s: [u8], from: u64, now: i64) -> Option<Found> {
         let .Some(clock) = clock_at(s, at + 7) else { return .None }
         // Fri Oct 11 22:14:15 2024
         let y = if clock.end + 5 <= s.len() && s[clock.end] == ' ' { digits(s, clock.end + 1, 4) } else { -1 }
-        if y >= 1970 && y < 2200 && (clock.end + 5 == s.len() || !(s[clock.end + 5] >= '0' && s[clock.end + 5] <= '9')) {
+        if y >= 1970 && y <= LAST_YEAR && (clock.end + 5 == s.len() || !(s[clock.end + 5] >= '0' && s[clock.end + 5] <= '9')) {
             return .Some(Found { ts: days_from(y, month, day) * 86_400 * SECOND + clock.ts, end: clock.end + 5 })
         }
         let this = std.time.civil_from_days(std.num.clamp(day_of(now), 0, 100_000)).year.to_i64()
@@ -152,7 +154,8 @@ pub fn time_at(s: [u8], from: u64, now: i64) -> Option<Found> {
 /// A time as a number: seconds, milliseconds, microseconds or nanoseconds since 1970, by how large it is.
 @overflow(wrap)
 pub fn time_of_number(x: f64) -> Option<i64> {
-    if !(x > 0.0) { return .None }
+    // As seconds, more than this doesn't fit, and as milliseconds it would be 1970.
+    if !(x > 0.0) || x > 9_000_000_000.0 && x < 100_000_000_000.0 { return .None }
     if x < 100_000_000_000.0 { .Some((x * 1000.0 + 0.5).floor().to_i64() * 1_000_000) } else if x < 100_000_000_000_000.0 { .Some((x * 1000.0 + 0.5).floor().to_i64() * 1_000) } else if x < 100_000_000_000_000_000.0 { .Some((x * 1000.0).to_i64()) } else if x < 9_200_000_000_000_000_000.0 { .Some(x.to_i64()) } else { .None }
 }
 
@@ -167,11 +170,12 @@ pub fn time_of_digits(s: [u8]) -> Option<i64> {
         x = x * 10 + (s[i] - '0').to_i64()
         i += 1
     }
-    if i < 9 { return .None }
+    // More digits than this don't fit.
+    if i < 9 || i == 19 && (x < 0 || n > 19 && s[19] >= '0' && s[19] <= '9') { return .None }
     if i < n {
         if s[i] != '.' && s[i] != 'e' && s[i] != 'E' { return .None }
         // A fraction of a second, to the last digit.
-        if s[i] == '.' && i <= 11 {
+        if s[i] == '.' && x < 9_000_000_000 {
             let unit: i64 = 100_000_000
             x = x * SECOND
             for c in s[i + 1..] {
@@ -183,10 +187,12 @@ pub fn time_of_digits(s: [u8]) -> Option<i64> {
         }
         return time_of_number(number_in(s) ?? return .None)
     }
+    if x > 9_000_000_000 && x < 100_000_000_000 { return .None }
     .Some(if x < 100_000_000_000 { x * SECOND } else if x < 100_000_000_000_000 { x * 1_000_000 } else if x < 100_000_000_000_000_000 { x * 1_000 } else { x })
 }
 
 /// A field that holds a time and nothing else.
+@overflow(wrap)
 pub fn parse_time(s: [u8], now: i64) -> Option<i64> {
     let t = std.bytes.trim_ascii(s)
     if t.len() == 0 { return .None }
@@ -196,7 +202,7 @@ pub fn parse_time(s: [u8], now: i64) -> Option<i64> {
     if t.len() >= 25 && t[3] == ',' && month_at(t, 8) > 0 {
         let day = digits(t, 5, 2)
         let y = digits(t, 12, 4)
-        if clock_at(t, 17) is .Some(clock) && day > 0 && y > 0 { return .Some(days_from(y, month_at(t, 8), day) * 86_400 * SECOND + clock.ts - zone_at(t, clock.end).ts) }
+        if clock_at(t, 17) is .Some(clock) && day > 0 && y >= 1970 && y <= LAST_YEAR { return .Some(days_from(y, month_at(t, 8), day) * 86_400 * SECOND + clock.ts - zone_at(t, clock.end).ts) }
     }
     .None
 }
@@ -246,6 +252,10 @@ const NOW: i64 = 1_798_711_872_000_000_000
 
 priv fn read_time(s: str) -> str { if parse_time(s, NOW) is .Some(t) { show_time(t) } else { "none" } }
 priv fn begins(s: str) -> (str, u64) { if time_at(s, 0, NOW) is .Some(f) { (show_time(f.ts), f.end) } else { ("none", 0) } }
+
+test "times that can't be right" {
+    for bad in ["9999-12-31T23:59:59Z", "2600-01-01 00:00:00", "Thu, 31 Dec 9999 10:11:12 GMT", "10/Oct/9999:13:55:36 -0700", "9999999999999999999", "99999999999999999999", "18446744073709551616", "99999999999.5", "1e400", "123456789012345678901234567890.5", "0000-00-00", "2026-13-45", "Oct 99 99:99:99"] { assert read_time(bad) == "none" }
+}
 
 test "times as programs write them" {
     assert show_time(NOW) == "2026-12-31T10:11:12.000Z" && show_time(0) == "1970-01-01T00:00:00.000Z" && show_time(-1) == "1969-12-31T23:59:59.999999999Z"

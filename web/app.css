@@ -59,7 +59,7 @@ main { padding: 20px 32px 56px; min-width: 0 }
 .hints button[aria-selected=true], .hints button:hover { background: var(--line); color: var(--ink) }
 .hints span:last-child { color: var(--soft) }
 .ranges { display: flex; gap: 2px }
-.ranges button { padding: 5px 10px; border-radius: 7px; color: var(--soft); font-weight: 500 }
+.ranges button { padding: 5px 10px; border-radius: 7px; color: var(--soft); font-weight: 500; white-space: nowrap }
 .ranges button:hover { color: var(--ink) }
 .ranges button[aria-pressed=true] { background: var(--ink); color: var(--page) }
 .live { display: inline-flex; gap: 7px; align-items: center; padding: 5px 12px; border-radius: 7px; font-weight: 600; background: var(--raised) }
@@ -202,7 +202,7 @@ form.make input:focus, .field:focus { outline: none; border-color: var(--blood) 
   main { padding: 10px 16px 44px }
   .ask { margin: 0 -16px; padding: 10px 16px }
   .search { flex-basis: 100% }
-  .ranges { overflow-x: auto; flex: 1 }
+  .ranges { overflow-x: auto; flex: 1 1 0; min-width: 0; scrollbar-width: none }
   .chart { margin: 0 -16px }
   .chart .most { left: 16px }
   .sum .speed { margin-left: 0; flex-basis: 100% }

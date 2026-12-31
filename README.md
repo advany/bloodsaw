@@ -31,11 +31,26 @@ Midnight Grocer, a made-up shop, has a bad night. It takes three seconds to make
 
 ## What it takes
 
-TABLE
+The same 11 million lines of a Hadoop file system, in four homes for logs on the same machine:
+
+| | Bloodsaw | VictoriaLogs | Elasticsearch | Loki |
+| --- | ---: | ---: | ---: | ---: |
+| Lines a second, until you can find them | **3.4 million** | 2.3 million | 220,000 | 620,000 |
+| On disk, of 1.57 GB | **72 MB** | 181 MB | 397 MB | 271 MB |
+| Memory when nothing happens | **8 MB** | 17 MB | 4.8 GB | 1.1 GB |
+| Ten questions, all together | **0.10 s** | 0.66 s | 0.43 s | 29 s |
+
+In a billion lines, it counts a common word in 62 ms and finds an id in 44 ms. They take 5.6 GB, and were 142 GB.
+
+**Where others win:** Elasticsearch finds a word with a star, such as `blk_16*`, 25 times faster, because it keeps a list of all words. VictoriaLogs is up to twice as fast at counting people and groups in JSON events, and can work with the results. Elasticsearch, Loki and VictoriaLogs also grow over many machines, and Bloodsaw doesn't. [How we measured](bench/README.md)
 
 ## What it costs
 
-COSTS
+100 GB of logs a day, in lines of 1 KB, are 3 billion lines a month. At [Datadog's list price](https://www.datadoghq.com/pricing/list/) that is **$5,400 a month**: $0.10 for each GB, and $1.70 for each million lines that you can search for 15 days.
+
+Here, 15 days of that take 70 GB of disk if your logs are like those of a file system, and 350 GB if they are JSON full of ids and texts that people wrote. That fits on one server with 8 cores, 64 GB of memory and two disks of 512 GB, for **€101 a month** [at Hetzner](https://www.hetzner.com/dedicated-rootserver/ax42/). Taking 100 GB a day needs less than a hundredth of it.
+
+The difference is that you run it yourself, and that there is no second machine that takes over.
 
 ## Send what you already have
 
@@ -73,7 +88,7 @@ We tested each of these with the program itself, and not with requests that we m
 
 ## Others
 
-OTHERS
+Two other programs in Blood keep logs too, and do things that Bloodsaw doesn't. [Devour](https://github.com/fahmiirsyadk/devour) also has traces, metrics, uptime checks and a screen for the terminal, hides secrets, and needs 16 MB of memory. It takes nearly all the formats in the list above, Datadog's too. It is made for smaller piles: lines are in SQLite, and a search for a rare word reads all lines of that time. It has no page yet. [Crimson](https://github.com/knevan/crimson) is built like it, with service levels and maps of services. Bloodsaw only does logs, and is for the big piles.
 
 ## Docs
 

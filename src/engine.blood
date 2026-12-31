@@ -340,22 +340,57 @@ priv fn Table.lane(mut t: Table, key: str, sel: Vec<u32>) -> Option<Lane> needs 
         return .Some(Lane { slots, entries: Dict { bytes: t.cols[col].dict.bytes.clone(), ends: t.cols[col].dict.ends.clone() } })
     }
     t.need_sel(col, sel)?
+    // If all that changes in a pattern is an id from a pool, the place in the pool says which lines have the same value.
+    // Then only different ones have to be written out. Values of two patterns are never the same.
+    let ids: Vec<Vec<u32>> = [[]]
+    if t.n > 0 { for code in 1..=t.cols[col].dict.len() { ids.push(Vec.filled(t.ids_in(col, code), 0)) } }
     let entries = Dict {}
+    let rest = Dict {}
     let entry: Vec<u8> = []
     let out = std.bytes.Bytes.new()
     for r in sel {
-        out.clear()
-        let tag = t.write(col, r.to_u64(), mut out)
-        if tag == 0 {
+        let row = r.to_u64()
+        let code = if row < t.cols[col].codes.len() { t.cols[col].codes[row].to_u64() } else { 0 }
+        if code == 0 {
             slots.push(0)
             continue
         }
+        let quick = t.n > 0 && ids[code].len() > 0
+        let id: u64 = if quick { t.cols[col].streams[t.cols[col].first[code - 1].to_u64() - 1].parts[0].numbers[t.cols[col].ranks[row].to_u64()] } else { 0 }
+        if quick && ids[code][id] > 0 {
+            slots.push(ids[code][id])
+            continue
+        }
+        out.clear()
+        let tag = t.write(col, row, mut out)
         entry.clear()
         entry.push(tag)
         entry.push_bytes(out)
-        slots.push(entries.intern(entry))
+        if quick {
+            ids[code][id] = entries.append(entry)
+            slots.push(ids[code][id])
+        } else { slots.push(rest.intern(entry) | FROM_REST) }
+    }
+    if rest.len() > 0 {
+        let from = entries.len().to_u32()
+        for i in 1..=rest.len() { let _ = entries.append(rest.entry(i)) }
+        for i in 0..slots.len() { if slots[i] & FROM_REST != 0 { slots[i] = (slots[i] & ~FROM_REST) + from } }
     }
     .Some(Lane { slots, entries })
+}
+
+const FROM_REST: u32 = 0x8000_0000
+
+/// How many ids there can be, plus one, if the lines of a pattern only differ in an id from a pool. Otherwise 0.
+priv fn Table.ids_in(t: Table, col: u64, code: u64) -> u64 {
+    if t.cols[col].counts[code - 1] == 0 || t.cols[col].first[code - 1] == 0 || count_holes(t.cols[col].dict.entry(code)) != 1 { return 0 }
+    let s = t.cols[col].first[code - 1].to_u64() - 1
+    let kind = t.cols[col].streams[s].kind
+    // A stream that isn't here has no lines among the chosen ones.
+    if t.cols[col].streams[s].n == 0 { return 0 }
+    if kind == POOLED { return t.opened.pools[t.cols[col].streams[s].pool].words.len() + 1 }
+    if kind == SHAPE && t.cols[col].streams[s].parts.len() == 1 && t.cols[col].streams[s].parts[0].pool > 0 { return t.opened.pools[t.cols[col].streams[s].parts[0].pool - 1].words.len() + 1 }
+    0
 }
 
 /// Makes sure that the values of these lines can be written.
@@ -523,7 +558,14 @@ priv fn Table.measure(mut t: Table, m: Measure, sel: Vec<u32>, local: Vec<u32>, 
         let .Some(lane) = move t.lane(m.field, sel)? else { return }
         let hashes: Vec<u64> = [0]
         for code in 1..=lane.entries.len() { hashes.push(std.hash.wyhash(lane.entries.entry(code)[1..], 3)) }
-        for i in 0..sel.len() { if lane.slots[i] != 0 { into.see(local[i].to_u64(), hashes[lane.slots[i].to_u64()]) } }
+        // Most values come back soon in the same group, and count once.
+        let last: Vec<u32> = Vec.filled(hashes.len(), 0)
+        for i in 0..sel.len() {
+            let slot = lane.slots[i].to_u64()
+            if slot == 0 || last[slot] == local[i] + 1 { continue }
+            last[slot] = local[i] + 1
+            into.see(local[i].to_u64(), hashes[slot])
+        }
         return
     }
     t.need_dict(col)?

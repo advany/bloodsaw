@@ -81,12 +81,16 @@ pub fn moment(s: str, now: i64) -> i64 fails { Bad } {
         if rest.len() < 3 || rest[0] != '-' && rest[0] != '+' { fail bad }
         let n: Option<i64> = try std.num.parse_i64(std.text.from_utf8_lossy(rest[1..rest.len() - 1]))
         let unit = span_unit(rest[rest.len() - 1]) ?? fail bad
-        let ns = std.num.clamp(n ?? fail bad, 0, 100_000_000) * std.num.min(unit, 31 * DAY_NS)
-        return if rest[0] == '-' { now - std.num.min(ns, now) } else { now + ns % (1000 * DAY_NS) }
+        // Nothing here is older than 1970, or more than a hundred years ahead.
+        let most = if rest[0] == '-' { now } else { 36_500 * DAY_NS }
+        let ns = std.num.clamp(n ?? fail bad, 0, most / unit) * unit
+        if (n ?? 0) > most / unit { ns = most }
+        return if rest[0] == '-' { now - ns } else { now + ns }
     }
     let digits: i64 = std.num.parse_i64(t) ?? 0
-    if digits > 0 { return time_of_digits(t) ?? digits * MS }
-    parse_time(t, now) ?? fail bad
+    let at = if digits > 0 && digits < 100_000_000 { digits * MS } else { parse_time(t, now) ?? fail bad }
+    if at < 0 || at > now + 36_500 * DAY_NS { fail bad }
+    at
 }
 
 priv fn span_unit(c: u8) -> Option<i64> {
@@ -101,8 +105,10 @@ pub fn span(s: str) -> i64 fails { Bad } {
     let unit = span_unit(b[b.len() - 1])
     let n: Option<i64> = try std.num.parse_i64(if unit is .None { s.clone() } else { s[..s.len() - 1].clone() })
     let x = n ?? fail bad
-    if x <= 0 || x > 100_000_000_000 { fail bad }
-    x * (if unit is .Some(u) { if x > 100_000 { fail bad } else { u } } else { MS })
+    let one = unit ?? MS
+    // At most ten thousand days.
+    if x <= 0 || x > 10_000 * DAY_NS / one { fail bad }
+    x * one
 }
 
 /// The search and the time of a question, as Datadog writes them.
@@ -110,6 +116,13 @@ priv fn read_filter(c: std.json.Cursor, now: i64) -> Question fails { std.json.B
     let q = Question { from: now - 15 * 60 * SECOND, to: now }
     let .Some(f) = c.opt_field("filter")? else { return q }
     only(f, ["query", "from", "to", "indexes", "storage_tier"], "filter")?
+    // Scripts for Datadog can name what there is only one of here.
+    if f.opt_field("indexes")? is .Some(list) {
+        let e = list
+        while e.next_elem()? is .Some(x) { if !is_one_of(["*", "main"], x.as_str()?) { fail Bad { why: "Bloodsaw has no indexes. Every line can be searched, so leave out the index ${x.as_str()?}" } } }
+    }
+    let tier = text_or(f, "storage_tier", "indexes")?
+    if tier != "indexes" { fail Bad { why: "Bloodsaw has one place for all lines, so leave out the storage tier $tier" } }
     q.filter = parse_search(text_or(f, "query", "")?)?
     q.from = moment(text_or(f, "from", "now-15m")?, now)?
     q.to = moment(text_or(f, "to", "now")?, now)?
@@ -117,6 +130,14 @@ priv fn read_filter(c: std.json.Cursor, now: i64) -> Question fails { std.json.B
     // A line of this very moment counts too.
     q.to += 1
     q
+}
+
+/// Steps of time begin at midnight in UTC, so a question for another time zone would get a wrong answer.
+priv fn check_options(c: std.json.Cursor) fails { std.json.Bad, Bad } {
+    let .Some(o) = c.opt_field("options")? else { return }
+    only(o, ["timezone", "timeOffset", "time_offset"], "options")?
+    let zone = text_or(o, "timezone", "UTC")?
+    if !is_one_of(["UTC", "GMT", "Etc/UTC", "Etc/GMT"], zone) || number_or(o, "timeOffset", 0)? > 0 || number_or(o, "time_offset", 0)? > 0 { fail Bad { why: "Bloodsaw counts in UTC. Leave out the time zone, and move the times yourself" } }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -143,6 +164,7 @@ priv fn ms_since(t0: u64) -> str {
 priv fn search_events(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad, Bad, SearchError, NoAnswer } {
     let c = std.json.Cursor.new(body)
     only(c, ["filter", "sort", "page", "options"], "a search")?
+    check_options(c)?
     let q = read_filter(c, ask.now)?
     let sort = text_or(c, "sort", "-timestamp")?
     if sort != "timestamp" && sort != "-timestamp" { fail Bad { why: "Lines can be sorted by timestamp or -timestamp, and not by $sort" } }
@@ -246,6 +268,8 @@ priv fn warnings(a: Answer) -> str { if a.lost == 0 { "" } else { ",\"warnings\"
 priv fn aggregate(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad, Bad, SearchError, NoAnswer } {
     let c = std.json.Cursor.new(body)
     only(c, ["compute", "filter", "group_by", "options", "page"], "an aggregation")?
+    check_options(c)?
+    if c.opt_field("page")? is .Some(p) && text_or(p, "cursor", "")?.len() > 0 { fail Bad { why: "Groups have no pages. Ask for up to 10000 of them with limit" } }
     let q = read_filter(c, ask.now)?
     // What to work out: its measure, its step of time, and its place in its cut.
     let wants: Vec<(Option<Measure>, i64)> = []
@@ -405,7 +429,9 @@ priv fn view(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sys.Fs,
     let after = text_or(c, "after", "")?
     if after.len() > 0 { q.after = .Some(LineId.parse(after) ?? fail Bad { why: "This cursor isn't one of Bloodsaw's" }) }
     if c.opt_field("oldest")? is .Some(x) { q.newest = !x.as_bool()? }
-    let step = number_or(c, "step", 0)?.to_i64() * MS
+    let every = number_or(c, "step", 0)?
+    if every > 10_000 * 86_400_000 { fail Bad { why: "A step has at most ten thousand days" } }
+    let step = every.to_i64() * MS
     if step > 0 {
         let split = text_or(c, "split", "status")?
         q.cuts.push(Cut { by: if split.len() > 0 { [split] } else { [] }, step })
@@ -605,6 +631,19 @@ priv fn change_settings(body: Vec<u8>) -> str needs { Desk } fails { std.json.Ba
         if views is .Some(v) { s.views = v.clone() }
     })?
     "{}"
+}
+
+test "times that are too large" {
+    let now: i64 = 1_798_711_872_000_000_000
+    for (text, want) in [("now-1000000d", 0i64), ("now-100000000w", 0), ("now-99999999999999s", 0), ("now-0d", now), ("now+999999999w", now + 36_500 * DAY_NS), ("9223372036854775807", -1), ("99999999999999999999999", -1), ("now-99999999999999999999d", -1)] {
+        let got: Option<i64> = try moment(text, now)
+        assert (got ?? -1) == want
+    }
+    for text in ["100000w", "20000w", "9223372036854775807", "0", "-5m", "99999999999999999999d", "w", ""] {
+        let got: Option<i64> = try span(text)
+        assert got.is_none()
+    }
+    assert span("1428w")? == 9_996 * DAY_NS && span("250")? == 250 * MS
 }
 
 test "times in questions" {

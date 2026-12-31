@@ -1,0 +1,44 @@
+# Tests and builds on Linux. It only runs when somebody asks for it: gh workflow run build.yml
+name: Build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BLOOD_VERSION: 0.0.28
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood, and a compiler for it
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends clang-18 lld-18 llvm-18
+          # Blood asks the linker for a format that only glibc 2.36 and newer can start. Without it, older systems can too.
+          printf '%s\n' '#!/bin/bash' 'for a do shift; [ "$a" = "-Wl,-z,pack-relative-relocs" ] || set -- "$@" "$a"; done' 'exec /usr/lib/llvm-18/bin/clang "$@"' | sudo tee /usr/lib/llvm-18/bin/clang-older > /dev/null
+          sudo chmod +x /usr/lib/llvm-18/bin/clang-older
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"; echo BLOOD_CC=/usr/lib/llvm-18/bin/clang-older >> "$GITHUB_ENV"
+          # The same machine code for every computer of this kind, not only for the one that builds it.
+          if [ "$RUNNER_ARCH" = X64 ]; then echo BLOOD_CPU=x86-64 >> "$GITHUB_ENV"; fi
+      - name: Test
+        run: blood check && blood test
+      - name: Build
+        run: blood build -o bloodsaw --opt 3 --lto full && ls -l bloodsaw
+      - name: See that it starts on an older Linux
+        run: docker run --rm -v "$PWD:/b:ro" ubuntu:22.04 /b/bloodsaw --version
+      - name: Kill it while lines pour in, and look for every line that was confirmed
+        run: python3 bench/crash.py ./bloodsaw 20
+      - name: Compare every answer with plain Python
+        run: pip install -q --break-system-packages regex && python3 bench/right.py ./bloodsaw
+      - uses: actions/upload-artifact@v7
+        with: { name: "bloodsaw-${{ matrix.name }}", path: bloodsaw }

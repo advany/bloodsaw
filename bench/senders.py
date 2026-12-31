@@ -6,7 +6,7 @@ import json, os, shutil, signal, subprocess, sys, tempfile, threading, time, url
 bin, only, port, slog = sys.argv[1], set(filter(None, (sys.argv[2:] or [''])[0].split(','))), int(os.environ.get('PORT', 7731)), int(os.environ.get('SYSLOG', 7732))
 work = tempfile.mkdtemp(prefix='senders-', dir=os.environ.get('TMP_IN')); os.makedirs(work + '/logs'); os.makedirs(work + '/conf')
 HOST, N, KEY = 'host.docker.internal', 200, 'key_senders'
-IMAGES = dict(agent='datadog/agent:7', otel='otel/opentelemetry-collector-contrib:latest', filebeat='docker.elastic.co/beats/filebeat:9.2.3', fluent='fluent/fluent-bit:latest', vector='timberio/vector:latest-debian', promtail='grafana/promtail:latest', debian='debian:12-slim', relay='alpine/socat:latest')
+IMAGES = dict(agent='datadog/agent:7', otel='otel/opentelemetry-collector-contrib:latest', filebeat='docker.elastic.co/beats/filebeat:9.2.3', fluent='fluent/fluent-bit:latest', vector='timberio/vector:latest-debian', promtail='grafana/promtail:latest', alloy='grafana/alloy:latest', logstash='docker.elastic.co/logstash/logstash:9.2.3', debian='debian:12-slim', relay='alpine/socat:latest')
 
 def lines(name):
     """Half JSON, half text. Every line says which one it is."""
@@ -42,7 +42,7 @@ sender('otelproto', 'OpenTelemetry Collector, Protobuf', 'shop'); sender('oteljs
 sender('filebeat', 'Filebeat 9.2')
 for n, h in dict(fluentes='Elasticsearch', fluentloki='Loki', fluentsplunk='Splunk', fluentdatadog='Datadog', fluentotel='OpenTelemetry').items(): sender(n, f'Fluent Bit as for {h}')
 for n, h in dict(vectores='Elasticsearch', vectorloki='Loki', vectorsplunk='Splunk', vectordatadog='Datadog').items(): sender(n, f'Vector as for {h}')
-sender('promtail', 'Promtail'); sender('dockersplunk', 'Docker’s log driver for Splunk'); sender('dockersyslog', 'Docker’s log driver for syslog, TCP')
+sender('promtail', 'Promtail'); sender('alloy', 'Grafana Alloy'); sender('logstash', 'Logstash 9.2'); sender('dockersplunk', 'Docker’s log driver for Splunk'); sender('dockersyslog', 'Docker’s log driver for syslog, TCP')
 sender('loggertcp', 'logger, RFC 5424 over TCP', 'myapp'); sender('loggerudp', 'logger, RFC 3164 over UDP', 'myapp', may_lose=6); sender('curl', 'curl with a file', 'web')
 sender('follow', 'Bloodsaw itself, --follow')
 
@@ -74,6 +74,12 @@ try:
         docker('vector', IMAGES['vector'], '--config', '/conf/vector.toml', before=['-v', conf('vector.toml', text) + ':/conf/vector.toml:ro'])
     if 'promtail' in senders:
         docker('promtail', IMAGES['promtail'], '-config.file=/conf.yaml', before=['-v', conf('promtail.yaml', f'server:\n  disable: true\npositions:\n  filename: /tmp/positions.yaml\nclients:\n  - url: {url}/loki/api/v1/push\nscrape_configs:\n  - job_name: orders\n    static_configs:\n      - labels: {{job: orders, env: test, __path__: /logs/promtail.log}}\n') + ':/conf.yaml:ro'])
+    if 'alloy' in senders:
+        text = f'local.file_match "orders" {{\n  path_targets = [{{"__path__" = "/logs/alloy.log", "job" = "orders"}}]\n}}\nloki.source.file "orders" {{\n  targets = local.file_match.orders.targets\n  forward_to = [loki.write.saw.receiver]\n}}\nloki.write "saw" {{\n  endpoint {{\n    url = "{url}/loki/api/v1/push"\n  }}\n}}\n'
+        docker('alloy', IMAGES['alloy'], 'run', '--disable-reporting', '--storage.path=/tmp/alloy', '/conf.alloy', before=['-v', conf('conf.alloy', text) + ':/conf.alloy:ro'])
+    if 'logstash' in senders:
+        text = f'input {{ file {{ path => "/logs/logstash.log" start_position => "beginning" sincedb_path => "/dev/null" }} }}\noutput {{ elasticsearch {{ hosts => ["{url}"] path => "/elastic" index => "orders" manage_template => false ilm_enabled => false data_stream => false }} }}\n'
+        docker('logstash', IMAGES['logstash'], before=['-v', conf('logstash.conf', text) + ':/usr/share/logstash/pipeline/logstash.conf:ro', '-e', 'XPACK_MONITORING_ENABLED=false', '-e', 'LS_JAVA_OPTS=-Xms512m -Xmx512m'])
     # These two are part of Docker itself, which can't reach this machine by its name. A relay next to it can.
     if on('dockersplunk', 'dockersyslog'):
         for p in (port, slog): start(f'relay{p}', IMAGES['relay'], [f'TCP-LISTEN:{p},fork,reuseaddr', f'TCP:{HOST}:{p}'], ['--network', 'host'])

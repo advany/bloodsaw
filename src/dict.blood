@@ -49,6 +49,13 @@ pub fn Dict.intern(mut d: Dict, entry: [u8]) -> u32 {
     code
 }
 
+/// Stores a value of which it is known that it is new, without a way to find it again.
+pub fn Dict.append(mut d: Dict, entry: [u8]) -> u32 {
+    d.bytes.push_bytes(entry)
+    d.ends.push(d.bytes.len().to_u32())
+    d.ends.len().to_u32()
+}
+
 /// The code of a value that is there already, or 0. One that was read from a file has no table to look in.
 @overflow(wrap)
 pub fn Dict.find(d: Dict, entry: [u8]) -> u32 {
