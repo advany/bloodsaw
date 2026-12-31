@@ -84,7 +84,13 @@ priv enum Raw {
     Group,
 }
 
-priv struct Reader { s: str, at: u64 = 0, next: Token = .End }
+priv struct Reader {
+    s: str
+    at: u64 = 0
+    next: Token = .End
+    /// How many brackets and NOTs this is in.
+    deep: u64 = 0
+}
 
 priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
 
@@ -229,6 +235,15 @@ priv fn Reader.all_of(mut r: Reader, key: str) -> Expr fails { SearchError } {
 }
 
 priv fn Reader.one(mut r: Reader, key: str) -> Expr fails { SearchError } {
+    // Each of them needs some room of the thread.
+    if r.deep == 100 { fail SearchError { why: "A search can have 100 brackets and minuses in each other, and this one has more" } }
+    r.deep += 1
+    let e = r.one_more(key)?
+    r.deep -= 1
+    e
+}
+
+priv fn Reader.one_more(mut r: Reader, key: str) -> Expr fails { SearchError } {
     let t = r.next.clone()
     r.advance_past(t)?
     match t {
@@ -263,6 +278,8 @@ priv fn Reader.one(mut r: Reader, key: str) -> Expr fails { SearchError } {
 /// Moves on, unless the value of a field is still to come in brackets. Then the bracket is next.
 priv fn Reader.advance_past(mut r: Reader, _t: Token) fails { SearchError } { r.advance()? }
 
+const NO_STATUS: str = "status is how bad a line is: debug, info, ok, notice, warn, error, critical, alert or emergency"
+
 /// Makes a condition of a field and a value. Without a field it is about words.
 priv fn condition(key: str, value: Raw) -> Expr fails { SearchError } {
     if key.starts_with("#") { fail SearchError { why: "$key is a calculated field, and Bloodsaw has none" } }
@@ -284,7 +301,10 @@ priv fn condition(key: str, value: Raw) -> Expr fails { SearchError } {
     let attribute = key.starts_with("@")
     if attribute && key.len() == 1 { fail SearchError { why: "The @ needs the name of an attribute behind it" } }
     let must = text_test(value, key)?
-    if key == "status" && must is .Is(s) { must = .Is(status_of(s)) }
+    if key == "status" {
+        if must is .Is(s) { must = .Is(known_status(s) ?? fail SearchError { why: "$NO_STATUS, and $s is none of them" }) }
+        if must is .Between { .. } { fail SearchError { why: "$NO_STATUS, and no number. For the answers of a web server there is @http.status_code" } }
+    }
     // Only attributes know large letters from small ones.
     if !attribute {
         if must is .Is(s) { must = .Is(std.text.lower(s)) }
@@ -588,8 +608,14 @@ test "stars, escapes and signs" {
 }
 
 test "what isn't there is refused with a reason" {
-    for bad in ["(a", "a)", "a OR", "OR a", "a AND", "-", "\"a", "status:", "@x:>abc", "@x:[1 5]", "@x:{1 TO 5}", "#calc:5", "index:main", "\"...\"", "=", "CIDR(@a)", "CIDR(@a,1.2.3)", "()", "env:(a:b)", "@:x", "ser*:x", "[1 TO 5]"] {
+    for bad in ["(a", "a)", "a OR", "OR a", "a AND", "-", "\"a", "status:", "@x:>abc", "@x:[1 5]", "@x:{1 TO 5}", "#calc:5", "index:main", "\"...\"", "=", "CIDR(@a)", "CIDR(@a,1.2.3)", "()", "env:(a:b)", "@:x", "ser*:x", "[1 TO 5]", "status:500", "status:>=400", "status:shipped", "status:(error OR nope)"] {
         assert shown(bad).starts_with("no: ")
+    }
+    // A search that goes very deep.
+    for (n, good) in [(90u64, true), (101, false), (500_000, false)] {
+        assert shown("${"(".repeat(n)}a${")".repeat(n)}").starts_with("no: ") != good
+        assert shown("${"-".repeat(n)}a").starts_with("no: ") != good
+        assert shown("${"env:(".repeat(1)}${"(".repeat(n - 1)}a${")".repeat(n)}").starts_with("no: ") != good
     }
     assert shown("@x:>abc") == "no: @x:> needs a number, and got abc"
 }

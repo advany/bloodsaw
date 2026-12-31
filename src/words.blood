@@ -152,13 +152,17 @@ pub fn word_end(s: [u8], from: u64) -> (u64, bool) {
 pub struct Word { pub from: u64, pub to: u64, pub digit: bool }
 
 /// The next word at or after a place.
+@inline
+pub fn next_word(s: [u8], at: u64) -> Option<Word> { next_word_in(s, at, false) }
+
+/// The same, also in JSON. There, `\n5` is the end of a line and a 5, and not the word n5.
 @overflow(wrap)
-pub fn next_word(s: [u8], at: u64) -> Option<Word> {
+pub fn next_word_in(s: [u8], at: u64, json: bool) -> Option<Word> {
     let i = at
     while i < s.len() {
         let k = KINDS[s[i].to_u64()]
         if k == GAP || k >= DOT && k <= COMMA {
-            i += 1
+            i += if json { sign_len(s, i) } else { 1 }
             continue
         }
         let (end, digit) = word_end(s, i)
@@ -167,6 +171,11 @@ pub fn next_word(s: [u8], at: u64) -> Option<Word> {
     }
     .None
 }
+
+/// How long a sign in JSON is that isn't in a word.
+@inline
+@overflow(wrap)
+priv fn sign_len(s: [u8], at: u64) -> u64 { if s[at] != '\\' { 1 } else if at + 1 < s.len() && s[at + 1] == 'u' { 6 } else { 2 } }
 
 /// Whether a UUID starts here, and ends with a word.
 @overflow(wrap)
@@ -212,8 +221,11 @@ pub fn read_len(b: [u8], mut at: u64) -> u64 {
 
 /// Splits a text. The words that change go to `vars`, each with its length in front, and leave a hole in `pattern`.
 /// Returns how many there are.
+pub fn split(s: [u8], mut pattern: Vec<u8>, mut vars: Vec<u8>) -> u32 { split_in(s, false, mut pattern, mut vars) }
+
+/// The same, also for JSON.
 @overflow(wrap)
-pub fn split(s: [u8], mut pattern: Vec<u8>, mut vars: Vec<u8>) -> u32 {
+pub fn split_in(s: [u8], json: bool, mut pattern: Vec<u8>, mut vars: Vec<u8>) -> u32 {
     let n = s.len()
     let i: u64 = 0
     // What comes before this is in the pattern already.
@@ -222,7 +234,7 @@ pub fn split(s: [u8], mut pattern: Vec<u8>, mut vars: Vec<u8>) -> u32 {
     while i < n {
         let k = KINDS[s[i].to_u64()]
         if k == GAP || k >= DOT && k <= COMMA {
-            i += 1
+            i += if json { sign_len(s, i) } else { 1 }
             continue
         }
         let (end, digit) = word_end(s, i)
@@ -353,6 +365,29 @@ test "a line can be split and put together again" {
     assert both_ways("nothing here").1 == 0 && both_ways("").1 == 0 && both_ways("5").0 == "*"
     let long = "x".repeat(300)
     assert both_ways("a ${long}1 b").0 == "a * b"
+}
+
+test "words in JSON" {
+    let text = "[\"up\\ndown\\t7a\",\"\\u001f5b\",\"\\\\n6\\\"c\", 12, 13]"
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while next_word_in(text, at, true) is .Some(w) {
+        words.push(text[w.from..w.to].clone())
+        at = w.to
+    }
+    assert words == ["up", "down", "7a", "5b", "n6", "c", "12", "13"]
+    let pattern: Vec<u8> = []
+    let vars: Vec<u8> = []
+    assert split_in(text, true, mut pattern, mut vars) == 5
+    let back = std.bytes.Bytes.new()
+    join(pattern, vars, mut back)
+    assert back.to_str()? == text
+    at = 0
+    for want in ["7a", "5b", "n6", "12", "13"] {
+        let len = read_len(vars, mut at)
+        assert std.bytes.eq(vars.view_range(at, at + len), want)
+        at += len
+    }
 }
 
 test "short numbers aren't noted, and names and long numbers are" {

@@ -22,7 +22,7 @@ curl -s http://localhost:7700/api/v2/logs/analytics/aggregate -H "Authorization:
 | `POST /api/v2/logs/analytics/aggregate` | `count`, `cardinality`, `sum`, `avg`, `min`, `max`, `median`, `pc75`, `pc90`, `pc95`, `pc98` and `pc99`, in total or as a timeseries, by any fields |
 | `GET /api/v1/validate` | Says that your key is right |
 
-Times are `now`, `now-15m`, ISO 8601, or milliseconds since 1970. A name that Bloodsaw doesn't know is an error, and never left out in silence. Datadog's `histogram` for number fields, `storage_tier` and `indexes` aren't there.
+Times are `now`, `now-15m`, ISO 8601, or milliseconds since 1970. A name that Bloodsaw doesn't know is an error, and never left out in silence. Datadog's `histogram` for number fields isn't there, and neither are indexes and storage tiers.
 
 Counts are always exact. `cardinality` is exact up to 200,000 different values, and an estimate above that, mostly within 1%. Percentiles are exact up to 50,000 different numbers, and right to a fortieth of a percent above that.
 

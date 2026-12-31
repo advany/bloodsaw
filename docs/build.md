@@ -10,9 +10,10 @@ blood build -o bloodsaw --opt 3 --lto full
 ## Check it
 
 ```bash
-python3 bench/right.py ./bloodsaw    # 834 questions, also answered by plain Python. Needs pip install regex
+python3 bench/right.py ./bloodsaw    # hundreds of questions, also answered by plain Python. Needs pip install regex
 python3 bench/crash.py ./bloodsaw    # kill it while lines pour in, and look for every line that was confirmed
 python3 bench/full.py ./bloodsaw     # fill a disk to the last byte. On a Mac
+python3 bench/odd.py ./bloodsaw      # requests that no program would send, to every address
 python3 bench/senders.py ./bloodsaw  # let the Datadog Agent and the other senders send lines. Needs Docker
 ```
 

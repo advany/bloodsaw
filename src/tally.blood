@@ -18,6 +18,8 @@ priv struct Different {
     seen: Set<u64> = Set.new()
     /// The longest row of zeros in each of 16,384 groups (HyperLogLog), once there are too many to count.
     rows: Vec<u8> = []
+    /// Values that another core counted.
+    more: u64 = 0
 }
 
 const GROUPS: u64 = 16_384
@@ -52,7 +54,7 @@ priv fn Different.absorb(mut d: Different, other: Different) {
 }
 
 priv fn Different.len(d: Different) -> f64 {
-    if d.rows.len() == 0 { return d.seen.len().to_f64() }
+    if d.rows.len() == 0 { return (d.seen.len() + d.more).to_f64() }
     let m = GROUPS.to_f64()
     let sum = 0.0
     let empty: u64 = 0
@@ -70,7 +72,7 @@ priv fn Different.len(d: Different) -> f64 {
 priv struct Spread { counts: Map<u64, u64> = Map.new(), rough: bool = false }
 
 @overflow(wrap)
-priv fn rounded(bits: u64) -> u64 { bits & 0xffff_fe00_0000_0000 | 0x100_0000_0000 }
+priv fn rounded(bits: u64) -> u64 { if bits << 1 == 0 { 0 } else { bits & 0xffff_fe00_0000_0000 | 0x100_0000_0000 } }
 
 priv fn Spread.add(mut s: Spread, bits: u64, n: u64) {
     let _ = s.counts.update_or_insert(if s.rough { rounded(bits) } else { bits }, { => n }, { mut x => x += n })
@@ -172,6 +174,26 @@ pub fn Tally.absorb(mut t: Tally, g: u64, other: Tally, from: u64) {
     }
 }
 
+/// How many different values this has seen, for all groups together. `None` if some of that is only an estimate.
+pub fn Tally.values(t: Tally) -> Option<u64> {
+    let n: u64 = 0
+    for s in t.sets {
+        if s.rows.len() > 0 { return .None }
+        n += s.seen.len()
+    }
+    .Some(n)
+}
+
+/// Adds only those values of a group whose number falls in one of so many parts.
+@overflow(wrap)
+pub fn Tally.absorb_part(mut t: Tally, g: u64, other: Tally, from: u64, part: u64, parts: u64) {
+    if from >= other.sets.len() { return }
+    for h in other.sets[from].seen.items_view() { if (h >> 32) * parts >> 32 == part { let _ = t.sets[g].seen.insert(h) } }
+}
+
+/// Adds how many values another core counted, which are all different from those here.
+pub fn Tally.count_more(mut t: Tally, other: Tally) { for g in 0..std.num.min(t.sets.len(), other.sets.len()) { t.sets[g].more += other.sets[g].seen.len() } }
+
 /// The result for a group. Nothing if it had no numbers.
 pub fn Tally.result(t: Tally, g: u64, share: f64) -> Option<f64> {
     match t.kind {
@@ -196,6 +218,14 @@ test "tallies, also when they are put together" {
         a.absorb(0, b, 1)
         assert a.result(0, 0.5) == .Some(want[i])
     }
+}
+
+test "very many numbers with zeros among them" {
+    let a = Tally.new(Measure { kind: .Percentile, field: "" })
+    a.grow(1)
+    for i in 0..120_000u64 { a.add(0, if i % 2 == 0 { 0.0 } else { (i + 1).to_f64() }) }
+    let high = a.result(0, 0.99) ?? 0.0
+    assert a.result(0, 0.25) == .Some(0.0) && high > 117_000.0 && high < 118_100.0
 }
 
 test "many different values are estimated well" {

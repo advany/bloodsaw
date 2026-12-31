@@ -48,6 +48,7 @@ pub fn read_delivery(mut t: Table, body: [u8], d: Delivery) fails { Refused } {
     let open: Vec<u8> = []
     if d.packed != PACKED_NONE { if !unpack(body, d.packed, mut open) { fail wrong("The body can't be unpacked") } }
     let b: [u8] = if d.packed != PACKED_NONE { open } else { body }
+    if (d.kind == KIND_LINES || d.kind == KIND_SPLUNK_RAW) && is_packed(b) { fail wrong("This is a packed file. Say so with the header Content-Encoding: gzip, or unpack it first") }
     t.raw += b.len()
     // Protobuf isn't text, but the texts in it are. The same goes for lengths in front of messages.
     let clean: Vec<u8> = []
@@ -66,7 +67,7 @@ pub fn read_delivery(mut t: Table, body: [u8], d: Delivery) fails { Refused } {
             KIND_LOKI => read_loki(mut t, mut line, b)?
             KIND_SPLUNK => read_splunk(mut t, mut line, b, d.extra)?
             KIND_SPLUNK_RAW | KIND_LINES => read_lines(mut t, mut line, b, d.extra)?
-            KIND_SYSLOG => read_syslog(mut t, mut line, b)?
+            KIND_SYSLOG => read_syslog(mut t, mut line, b, d.extra)?
             _ => fail wrong("Nobody knows this kind of request")
         }
     } catch {
@@ -79,6 +80,14 @@ pub fn read_delivery(mut t: Table, body: [u8], d: Delivery) fails { Refused } {
 priv fn begin(mut t: Table, mut line: Draft) fails { Refused } {
     if t.rows() >= MAX_ROWS { fail Refused { status: 413, why: TOO_MANY } }
     line.start(mut t)
+}
+
+/// The time zone of times that don't name theirs: `zone=+01:00`. Without it, that is UTC.
+priv fn zone_param(extra: str) -> i64 fails { Refused } {
+    let zone = param(extra, "zone")
+    if zone.len() == 0 { return 0 }
+    // A plus in an address is a space.
+    parse_zone(if zone.starts_with(" ") { "+${zone[1..]}" } else { zone }) ?? fail wrong("zone is written as +01:00, and not as $zone")
 }
 
 /// A parameter in the address.
@@ -130,7 +139,7 @@ priv fn datadog_line(mut t: Table, mut line: Draft, mut p: std.json.Pull, extra:
         let v = p.read_str_bytes(mut text)?
         match known {
             1 => line.message(mut t, v)
-            2 => line.sender_status(std.text.from_utf8_lossy(v))
+            2 => if known_status(v) is .Some(s) { line.sender_status(s) } else { line.field(mut t, "status", TAG_STR, v) }
             4 => line.fixed(mut t, COL_HOST, v)
             5 => line.fixed(mut t, COL_SERVICE, v)
             6 => line.fixed(mut t, COL_SOURCE, v)
@@ -152,6 +161,9 @@ priv fn said_in_address(mut t: Table, mut line: Draft, extra: str) {
 // ---------------------------------------------------------------------------------------------------------
 // Files
 
+/// Whether this is the beginning of a packed file: of gzip, zstd, zip, bzip2 or xz.
+pub fn is_packed(b: [u8]) -> bool { b.len() > 4 && (b[0] == 0x1f && b[1] == 0x8b || b[0] == 0x28 && b[1] == 0xb5 && b[2] == 0x2f && b[3] == 0xfd || b[0] == 'P' && b[1] == 'K' && b[2] == 3 || b[0] == 'B' && b[1] == 'Z' && b[2] == 'h' && b[3] >= '1' && b[3] <= '9' && b[4] == '1' || b[0] == 0xfd && b[1] == '7' && b[2] == 'z' && b[3] == 'X') }
+
 /// One line of a file after another. A line without a time has that of the line before, so a stack trace stays together.
 priv fn read_lines(mut t: Table, mut line: Draft, b: [u8], extra: str) fails { Refused } {
     let service = param(extra, "service")
@@ -164,6 +176,7 @@ priv fn read_lines(mut t: Table, mut line: Draft, b: [u8], extra: str) fails { R
     line.look_for_time = true
     let field = param(extra, "time_field")
     if field.len() > 0 { line.time_field = if field.starts_with("@") { field.clone() } else { "@$field" } }
+    line.zone = zone_param(extra)?
     let start = t.rows()
     let last = line.now
     let known = false
@@ -385,8 +398,11 @@ priv fn clean_text(b: [u8], mut scratch: Vec<u8>) -> [u8] from { b, scratch } {
     scratch.view_of()
 }
 
+/// Values in values go this deep, as in most programs that read Protobuf.
+const DEEPEST: u64 = 100
+
 /// `AnyValue`: a text, a yes or no, a whole number, a number, a list, an object or bytes.
-priv fn wire_value(mut t: Table, mut line: Draft, name: [u8], b: [u8], from: u64, to: u64, resource: bool) fails { Refused } {
+priv fn wire_value(mut t: Table, mut line: Draft, name: [u8], b: [u8], from: u64, to: u64, resource: bool, depth: u64) fails { Refused } {
     let at = from
     let scratch: Vec<u8> = []
     while next_wire(b, mut at, to)? is .Some(w) {
@@ -400,12 +416,12 @@ priv fn wire_value(mut t: Table, mut line: Draft, name: [u8], b: [u8], from: u64
             4 => line.number_field(mut t, name, show_f64(std.f64.from_bits(w.x)))
             5 => {
                 let out = std.bytes.Bytes.new()
-                wire_json(b, from, to, mut out)?
+                wire_json(b, from, to, mut out, depth)?
                 line.field(mut t, name, TAG_JSON, out)
             }
             6 => {
                 let inner = w.from
-                while next_wire(b, mut inner, w.to)? is .Some(pair) { if pair.no == 1 { wire_pair(mut t, mut line, name, b, pair.from, pair.to, false)? } }
+                while next_wire(b, mut inner, w.to)? is .Some(pair) { if pair.no == 1 { wire_pair(mut t, mut line, name, b, pair.from, pair.to, false, depth + 1)? } }
             }
             _ => line.field(mut t, name, TAG_STR, std.enc.base64_str(b[w.from..w.to], .Standard))
         }
@@ -421,7 +437,8 @@ pub fn show_f64(x: f64) -> str {
 }
 
 /// `KeyValue`, with the name of what it is in.
-priv fn wire_pair(mut t: Table, mut line: Draft, above: [u8], b: [u8], from: u64, to: u64, resource: bool) fails { Refused } {
+priv fn wire_pair(mut t: Table, mut line: Draft, above: [u8], b: [u8], from: u64, to: u64, resource: bool, depth: u64) fails { Refused } {
+    if depth > DEEPEST { fail wrong(TOO_DEEP) }
     let name = above.to_vec()
     if name.len() > 0 { name.push('.') }
     let value: Option<Wire> = .None
@@ -432,11 +449,14 @@ priv fn wire_pair(mut t: Table, mut line: Draft, above: [u8], b: [u8], from: u64
             name.push_bytes(clean_text(b[w.from..w.to], mut scratch))
         } else if w.no == 2 { value = .Some(w) }
     }
-    if value is .Some(w) { wire_value(mut t, mut line, name, b, w.from, w.to, resource)? }
+    if value is .Some(w) { wire_value(mut t, mut line, name, b, w.from, w.to, resource, depth)? }
 }
 
+const TOO_DEEP: str = "Bloodsaw takes values in values up to 100 deep, and these go further"
+
 /// A value as JSON.
-priv fn wire_json(b: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) fails { Refused } {
+priv fn wire_json(b: [u8], from: u64, to: u64, mut out: std.bytes.Bytes, depth: u64) fails { Refused } {
+    if depth > DEEPEST { fail wrong(TOO_DEEP) }
     let at = from
     let any = false
     while next_wire(b, mut at, to)? is .Some(w) {
@@ -455,7 +475,7 @@ priv fn wire_json(b: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) fails {
                 let n: u64 = 0
                 while next_wire(b, mut inner, w.to)? is .Some(x) {
                     if n > 0 { out.push_byte(',') }
-                    wire_json(b, x.from, x.to, mut out)?
+                    wire_json(b, x.from, x.to, mut out, depth + 1)?
                     n += 1
                 }
                 out.push_byte(']')
@@ -473,7 +493,7 @@ priv fn wire_json(b: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) fails {
                     while next_wire(b, mut k, pair.to)? is .Some(x) { if x.no == 1 { key = std.text.from_utf8_lossy(b[x.from..x.to]) } else if x.no == 2 { value = .Some(x) } }
                     std.json.push_str(mut out, key)
                     out.push_byte(':')
-                    if value is .Some(x) { wire_json(b, x.from, x.to, mut out)? } else { out.push_str("null") }
+                    if value is .Some(x) { wire_json(b, x.from, x.to, mut out, depth + 1)? } else { out.push_str("null") }
                 }
                 out.push_byte('}')
             }
@@ -533,15 +553,15 @@ priv fn otlp_record(mut t: Table, mut line: Draft, b: [u8], r: Wire, about: Vec<
                 while next_wire(b, mut k, w.to)? is .Some(x) {
                     if x.no == 1 { line.message(mut t, clean_text(b[x.from..x.to], mut scratch)) } else if x.no == 6 {
                         let q = x.from
-                        while next_wire(b, mut q, x.to)? is .Some(pair) { if pair.no == 1 { wire_pair(mut t, mut line, "", b, pair.from, pair.to, false)? } }
+                        while next_wire(b, mut q, x.to)? is .Some(pair) { if pair.no == 1 { wire_pair(mut t, mut line, "", b, pair.from, pair.to, false, 0)? } }
                     } else {
                         let out = std.bytes.Bytes.new()
-                        wire_json(b, w.from, w.to, mut out)?
+                        wire_json(b, w.from, w.to, mut out, 0)?
                         line.message(mut t, out)
                     }
                 }
             }
-            6 => wire_pair(mut t, mut line, "", b, w.from, w.to, false)?
+            6 => wire_pair(mut t, mut line, "", b, w.from, w.to, false, 0)?
             9 => if w.to > w.from { line.trace_id(mut t, std.enc.hex_str(b[w.from..w.to])) }
             10 => if w.to > w.from { line.span_id(mut t, std.enc.hex_str(b[w.from..w.to])) }
             11 => if seen == 0 && w.x > 0 { line.sender_time(mut t, w.x.to_i64()) }
@@ -550,7 +570,7 @@ priv fn otlp_record(mut t: Table, mut line: Draft, b: [u8], r: Wire, about: Vec<
         }
     }
     if level.len() > 0 { line.sure_status(level) } else if said.len() > 0 { line.sure_status(status_of(said)) }
-    for w in about { wire_pair(mut t, mut line, "", b, w.from, w.to, true)? }
+    for w in about { wire_pair(mut t, mut line, "", b, w.from, w.to, true, 0)? }
     if scope.len() > 0 { line.field(mut t, "otel.scope.name", TAG_STR, scope) }
     line.finish(mut t)
 }
@@ -627,7 +647,7 @@ priv fn loki_label(mut t: Table, mut line: Draft, key: str, value: str) {
     match key {
         "service" | "service_name" => line.fixed(mut t, COL_SERVICE, value)
         "host" | "hostname" | "node_name" => line.fixed(mut t, COL_HOST, value)
-        "level" | "detected_level" | "severity" => if value != "unknown" { line.sender_status(value) }
+        "level" | "detected_level" | "severity" => if known_status(value) is .Some(s) { line.sender_status(s) } else if value != "unknown" { line.tag(mut t, key, value) }
         _ => line.tag(mut t, key, value)
     }
 }
@@ -663,7 +683,7 @@ priv fn read_loki_json(mut t: Table, mut line: Draft, b: [u8]) fails { std.json.
 
 /// What Loki calls structured metadata are fields of one line.
 priv fn loki_meta(mut t: Table, mut line: Draft, key: str, value: str) {
-    if key == "trace_id" || key == "traceID" { line.trace_id(mut t, value) } else if key == "span_id" { line.span_id(mut t, value) } else if key == "level" || key == "detected_level" { if value != "unknown" { line.sender_status(value) } } else { line.field(mut t, key, TAG_STR, value) }
+    if key == "trace_id" || key == "traceID" { line.trace_id(mut t, value) } else if key == "span_id" { line.span_id(mut t, value) } else if (key == "level" || key == "detected_level") && (value == "unknown" || known_status(value).is_some()) { if known_status(value) is .Some(s) { line.sender_status(s) } } else { line.field(mut t, key, TAG_STR, value) }
 }
 
 /// `{app="web", env="prod"}`
@@ -704,7 +724,7 @@ priv fn read_loki(mut t: Table, mut line: Draft, b: [u8]) fails { Refused } {
                     let nano: i64 = 0
                     let q = w.from
                     while next_wire(b, mut q, w.to)? is .Some(x) { if x.no == 1 { sec = x.x.to_i64() } else if x.no == 2 { nano = x.x.to_i64() } }
-                    if sec > 0 && sec < 9_000_000_000 { line.sender_time(mut t, sec * SECOND + nano) }
+                    if sec > 0 && sec < 9_000_000_000 && nano >= 0 && nano < SECOND { line.sender_time(mut t, sec * SECOND + nano) }
                 } else if w.no == 2 { line.message(mut t, clean_text(b[w.from..w.to], mut scratch)) } else if w.no == 3 {
                     let key = ""
                     let value = ""
@@ -784,17 +804,43 @@ priv fn splunk_event(mut t: Table, mut line: Draft, mut p: std.json.Pull) fails 
 
 const FACILITIES: [str; 24] = ["kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp", "ntp", "audit", "alert", "clock", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"]
 
-priv fn read_syslog(mut t: Table, mut line: Draft, b: [u8]) fails { Refused } {
+/// `zone` in the address is that of the server when the messages came.
+priv fn read_syslog(mut t: Table, mut line: Draft, b: [u8], extra: str) fails { Refused } {
+    line.zone = zone_param(extra)?
     let scratch: Vec<u8> = []
+    let late = some_are_late(b, line.now, line.zone)
     let at: u64 = 0
     while at < b.len() {
         let len = read_len(b, mut at)
         let end = std.num.min(at + len, b.len())
         begin(mut t, mut line)?
-        syslog_line(mut t, mut line, clean_text(std.bytes.trim_ascii_end(b[at..end]), mut scratch))
+        syslog_line(mut t, mut line, clean_text(std.bytes.trim_ascii_end(b[at..end]), mut scratch), late)
         line.finish(mut t)
         at = end
     }
+}
+
+/// Whether some of these messages are surely late, because a sender kept them for a while. Then the others that look late are
+/// so too, and not from another time zone.
+priv fn some_are_late(b: [u8], now: i64, zone: i64) -> bool {
+    let at: u64 = 0
+    while at < b.len() {
+        let len = read_len(b, mut at)
+        let end = std.num.min(at + len, b.len())
+        let s = b[at..end]
+        at = end
+        let (_, from) = priority(s)
+        if from < s.len() && time_at(s, from, now) is .Some(f) && !f.zoned && f.ts - zone < now - 300 * SECOND && zone_apart(f.ts - zone - now) is .None { return true }
+    }
+    false
+}
+
+/// The number between `<` and `>`, and where the message goes on after it.
+priv fn priority(s: [u8]) -> (Option<u64>, u64) {
+    if s.len() < 3 || s[0] != '<' { return (.None, 0) }
+    let close = std.bytes.find_byte(s, 0, std.num.min(s.len(), 6), '>')
+    let n: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(s[1..std.num.max(close, 1)]))
+    if n is .Some(p) && p < 192 && close < s.len() && s[close] == '>' { (.Some(p), close + 1) } else { (.None, 0) }
 }
 
 /// A word up to the next space, and `None` for a dash.
@@ -807,21 +853,16 @@ priv fn syslog_word(s: [u8], mut at: u64) -> [u8] from { s } {
 
 /// `<34>1 2003-10-11T22:14:15.003Z host app 12 ID47 [x@1 a="b"] text` (RFC 5424), or `<34>Oct 11 22:14:15 host app[12]: text`
 /// (RFC 3164) and what programs make of that.
-priv fn syslog_line(mut t: Table, mut line: Draft, s: [u8]) {
-    let at: u64 = 0
-    if s.len() > 2 && s[0] == '<' {
-        let close = std.bytes.find_byte(s, 0, std.num.min(s.len(), 6), '>')
-        let pri: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(s[1..std.num.max(close, 1)]))
-        if pri is .Some(p) && p < 192 && close < s.len() && s[close] == '>' {
-            line.sender_status("${p % 8}")
-            line.field(mut t, "syslog.facility", TAG_STR, FACILITIES[p / 8])
-            at = close + 1
-        }
+priv fn syslog_line(mut t: Table, mut line: Draft, s: [u8], late: bool) {
+    let (pri, at) = priority(s)
+    if pri is .Some(p) {
+        line.sender_status("${p % 8}")
+        line.field(mut t, "syslog.facility", TAG_STR, FACILITIES[p / 8])
     }
     if at + 2 < s.len() && s[at] == '1' && s[at + 1] == ' ' {
         at += 2
         let when = syslog_word(s, mut at)
-        if parse_time(when, line.now) is .Some(ts) { line.sender_time(mut t, ts) }
+        if parse_time_in(when, line.now, line.zone) is .Some(ts) { line.sender_time(mut t, ts) }
         line.fixed(mut t, COL_HOST, syslog_word(s, mut at))
         line.fixed(mut t, COL_SERVICE, syslog_word(s, mut at))
         let pid = syslog_word(s, mut at)
@@ -835,7 +876,12 @@ priv fn syslog_line(mut t: Table, mut line: Draft, s: [u8]) {
         return
     }
     if at < s.len() && time_at(s, at, line.now) is .Some(f) {
-        line.sender_time(mut t, f.ts)
+        let ts = f.ts
+        if !f.zoned {
+            ts = ts - line.zone
+            if (ts > line.now || !late) && zone_apart(ts - line.now) is .Some(off) { ts = ts - off }
+        }
+        line.sender_time(mut t, ts)
         at = f.end
         if at < s.len() && s[at] == ' ' { at += 1 }
         // A host, unless the name of the program comes at once.
@@ -901,6 +947,7 @@ test "what the Datadog Agent sends" {
     assert lines_from(KIND_DATADOG, "{}", "") == [] && lines_from(KIND_DATADOG, "[]", "") == [] && lines_from(KIND_DATADOG, "", "") == []
     assert lines_from(KIND_DATADOG, "{\"message\":\"a\",\"x\":{\"y\":1}}\n{\"message\":\"b\"}", "ddsource=curl&service=s&ddtags=env%3Adev") == ["@x.y=1# env=dev message=a service=s source=curl status=info", "env=dev message=b service=s source=curl status=info"]
     assert lines_from(KIND_DATADOG, "plain ERROR text\nand more", "service=s") == ["message=plain ERROR text service=s status=error", "message=and more service=s status=info"]
+    assert lines_from(KIND_DATADOG, "[{\"message\":\"a\",\"status\":\"shipped\"},{\"message\":\"b\",\"status\":\"WARN\"}]", "") == ["@status=shipped message=a status=info", "message=b status=warn"]
     assert lines_from(KIND_DATADOG, "[1]", "")[0].starts_with("400") && lines_from(KIND_DATADOG, "{\"a\":", "")[0].starts_with("400")
 }
 
@@ -917,6 +964,35 @@ test "messages that end too early" {
             for line in lines_from(KIND_SYSLOG, body, "") { assert !line.starts_with("400") }
         }
     }
+}
+
+/// The times of messages that came at 10:11:12 in UTC.
+priv fn times_from(messages: Vec<str>, zone: str) -> str {
+    let body: Vec<u8> = []
+    for m in messages {
+        push_len(mut body, m.len())
+        body.push_str(m)
+    }
+    let t = Table.new()
+    let r = try read_delivery(mut t, body, Delivery { kind: KIND_SYSLOG, now: 1_798_711_872_000_000_000, extra: if zone.len() == 0 { "" } else { "zone=$zone" } })
+    if r is .Err(_) { "none" } else { std.text.join([show_time(ts).replace("2026-12-31T", "").replace(".000Z", "") for ts in t.ts], " ") }
+}
+
+test "old messages of syslog, from other time zones" {
+    let here = "%2B01%3A00"
+    assert times_from(["<34>1 2026-12-31T08:11:12Z h a - - - x", "<34>2026-12-31T08:11:12-01:00 h a: x"], here) == "08:11:12 09:11:12"
+    // From here, from London, New York and India, and from servers in UTC.
+    for (clock, zone, want) in [("11:11:10", true, "10:11:10"), ("10:11:10", true, "10:11:10"), ("05:11:10", true, "10:11:10"), ("15:41:10", true, "10:11:10"), ("11:11:10", false, "10:11:10"), ("05:11:10", false, "10:11:10")] { assert times_from(["<34>Dec 31 $clock h a: x"], if zone { here } else { "" }) == want }
+    // Late, and one among others that are.
+    assert times_from(["<34>Dec 31 09:50:00 h a: x"], here) == "08:50:00" && times_from(["<34>Dec 31 10:11:10 h a: x", "<34>Dec 31 10:20:00 h a: x"], here) == "09:11:10 09:20:00"
+    assert times_from(["<34>Dec 31 10:11:10 h a: x"], "CET") == "none"
+}
+
+test "files with times in another zone, and packed files" {
+    let t = Table.new()
+    read_delivery(mut t, "2026-12-31 11:00:00 one\n2026-12-31T11:00:00+02:00 two\n{\"time\":\"2026-12-31 12:00:00\",\"msg\":\"three\"}", Delivery { kind: KIND_LINES, now: 1_798_711_872_000_000_000, extra: "zone=+01:00" })?
+    assert [show_time(ts) for ts in t.ts] == ["2026-12-31T10:00:00.000Z", "2026-12-31T09:00:00.000Z", "2026-12-31T11:00:00.000Z"]
+    assert lines_from(KIND_LINES, [0x1f, 0x8b, 8, 0, 0, 0], "")[0].starts_with("400") && lines_from(KIND_LINES, "BZh is no file", "").len() == 1
 }
 
 /// A record of OpenTelemetry with this value as a field, and in a list.
@@ -943,6 +1019,31 @@ priv fn wire(no: u64, body: [u8]) -> Vec<u8> {
     out
 }
 
+priv fn with_attribute(v: Vec<u8>) -> Vec<str> { lines_from(KIND_OTLP, wire(1, wire(2, wire(2, join_bytes([wire(5, wire(1, "x")), wire(6, join_bytes([wire(1, "n"), wire(2, v)]))])))), "") }
+
+/// A list in a list in a list. The lengths are worked out from the inside, and written from the outside.
+priv fn deep_list(n: u64) -> Vec<u8> {
+    let lens: Vec<(u64, u64)> = []
+    let size: u64 = 2
+    for _ in 0..n {
+        let inner = 1 + (bits_of(size) + 6) / 7 + size
+        lens.push((inner, size))
+        size = 1 + (bits_of(inner) + 6) / 7 + inner
+    }
+    let out: Vec<u8> = []
+    let i = n
+    while i > 0 {
+        i -= 1
+        out.push(42)
+        push_len(mut out, lens[i].0)
+        out.push(10)
+        push_len(mut out, lens[i].1)
+    }
+    out.push(24)
+    out.push(5)
+    out
+}
+
 priv fn join_bytes(parts: Vec<Vec<u8>>) -> Vec<u8> {
     let out: Vec<u8> = []
     for p in parts { out.push_bytes(p) }
@@ -960,9 +1061,22 @@ test "OpenTelemetry's Protobuf, and Loki's" {
     assert lines_from(KIND_OTLP, body, "") == ["@n=5# @otel.scope.name=lib message=hello service=api status=warn trace_id=abcd"]
     assert lines_from(KIND_OTLP, body[..body.len() - 3], "")[0].starts_with("400")
 
+    // Values in values, and one that goes too far.
+    for (n, good) in [(90u64, true), (120, false)] {
+        for no in [5u64, 6] {
+            let v: Vec<u8> = [24, 5]
+            for _ in 0..n { v = wire(no, if no == 5 { wire(1, v) } else { wire(1, join_bytes([wire(1, "k"), wire(2, v)])) }) }
+            assert with_attribute(v)[0].starts_with("400") != good
+        }
+    }
+    assert with_attribute(deep_list(200_000))[0].starts_with("400")
+
     let entry = join_bytes([wire(1, [8, 0xc0, 0xd1, 0xd8, 0xd9, 6, 16, 5]), wire(2, "a line"), wire(3, join_bytes([wire(1, "k"), wire(2, "v")]))])
     let push = wire(1, join_bytes([wire(1, "{app=\"web\", service_name=\"s\", q=\"a\\\"b\"}"), wire(2, entry)]))
     assert lines_from(KIND_LOKI, push, "") == ["@k=v app=web message=a line q=a\"b service=s status=info"]
+    // More nanoseconds than there are in a second.
+    let odd = join_bytes([wire(1, [8, 0xc0, 0xd1, 0xd8, 0xd9, 6, 16, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]), wire(2, "b")])
+    assert lines_from(KIND_LOKI, wire(1, join_bytes([wire(1, "{level=\"odd\"}"), wire(2, odd)])), "") == ["level=odd message=b status=info"]
     assert lines_from(KIND_LOKI_JSON, "{\"streams\":[{\"stream\":{\"app\":\"web\",\"level\":\"warn\"},\"values\":[[\"1798711000000000001\",\"one\"],[\"1798711000000000002\",\"two\",{\"trace_id\":\"t\"}]]}]}", "") == ["app=web message=one status=warn", "app=web message=two status=warn trace_id=t"]
 }
 

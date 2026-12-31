@@ -61,21 +61,58 @@ priv fn push_message(mut out: Vec<u8>, m: [u8]) {
 /// What is gathered, and since when.
 priv struct Gathered { bytes: Vec<u8> = [], since: u64 = 0 }
 
+/// Where a part of the messages ends that fits in one request, however short they are.
+priv fn some_messages(b: [u8]) -> u64 {
+    let at: u64 = 0
+    for _ in 0..20_000u64 {
+        if at >= b.len() || at >= 8_000_000 { break }
+        let len = read_len(b, mut at)
+        at += len
+    }
+    std.num.min(at, b.len())
+}
+
 /// Hands over what was gathered. If the store doesn't take it, it stays here, and the senders over TCP have to wait.
-priv fn Gathered.pass(mut g: Gathered) -> bool needs { Store, std.sys.Clock } {
-    if g.bytes.len() == 0 { return true }
-    let done = try Store.add(g.bytes, Delivery { kind: KIND_SYSLOG, now: std.time.wall_ns() })
-    // What can't be read now can't be read later either.
-    if done is .Err(e) && e.status == 503 { return false }
+priv fn Gathered.pass(mut g: Gathered) -> bool needs { Store, std.sys.Clock, std.sys.Stdio } {
+    let from: u64 = 0
+    while from < g.bytes.len() {
+        let end = from + some_messages(g.bytes.view_of()[from..])
+        // Old messages don't say in which time zone they are. Most come from this one.
+        let done = try Store.add(g.bytes.view_range(from, end), Delivery { kind: KIND_SYSLOG, now: std.time.wall_ns(), extra: zone_here() })
+        if done is .Err(e) {
+            if e.status == 503 {
+                g.bytes = g.bytes.view_range(from, g.bytes.len()).to_vec()
+                return false
+            }
+            // What can't be read now can't be read later either.
+            std.sys.Stdio.eprintln("Some messages of syslog were not taken. ${e.why}")
+        }
+        from = end
+    }
     g.bytes.clear()
     true
+}
+
+/// The same, and tries again until it works.
+priv fn Gathered.pass_all(mut g: Gathered, stop: std.sync.Atomic<bool>) needs { Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { while !g.pass() && !stop.load(.Relaxed) { std.tasks.sleep(std.time.millis(500)) ?? return } }
+
+/// The time zone of this server, as an address says it: `zone=%2B01%3A00`.
+priv fn zone_here() -> str needs { std.sys.Clock } {
+    let zone: i64 = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+    if zone == 0 { "" } else { "zone=${encode(show_zone(zone))}" }
+}
+
+/// Seconds east of UTC as `+01:00`.
+priv fn show_zone(s: i64) -> str {
+    let minutes = (if s < 0 { 0 - s } else { s }).to_u64() / 60
+    "${if s < 0 { "-" } else { "+" }}${two(minutes / 60)}:${two(minutes % 60)}"
 }
 
 pub fn take_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16) needs { Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     listen_syslog(stop, open, port) catch { e => std.sys.Stdio.eprintln("Syslog on port $port stopped: ${std.text.show(e.kind)}") }
 }
 
-priv fn listen_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16) needs { Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn listen_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16) needs { Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let addr = if open { std.sys.SocketAddr.unspecified(port) } else { std.sys.SocketAddr.localhost(port) }
     let udp = std.sys.Net.socket(.V4, .Datagram)?
     defer std.sys.Net.close_quiet(move udp)
@@ -95,6 +132,8 @@ priv fn listen_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16) needs 
     while !stop.load(.Relaxed) {
         let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(100_000_000))?
         for ev in ready {
+            // Many senders at once can have more to say than should lie here.
+            if g.bytes.len() >= GATHER_BYTES { g.pass_all(stop) }
             if ev.token.raw == UDP {
                 // Each packet is a message.
                 for _ in 0..2000u64 {
@@ -138,7 +177,7 @@ priv fn listen_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16) needs 
             continue
         }
         if g.bytes.len() >= GATHER_BYTES || std.perf.now_ns() - g.since >= GATHER_NS {
-            while !g.pass() && !stop.load(.Relaxed) { std.tasks.sleep(std.time.millis(500)) ?? break }
+            g.pass_all(stop)
             g.since = std.perf.now_ns()
         }
     }
@@ -204,7 +243,8 @@ priv fn read_on(mut r: Read, known: bool, note: str, about: str) -> bool needs {
         if b.len() < 4_000_000 { return false }
         end = b.len()
     }
-    let _ = Store.add(b.view_range(0, end), Delivery { kind: KIND_LINES, now: std.time.wall_ns(), extra: about.clone() })?
+    // Whoever writes this file is on the same machine, so its times are in the same zone.
+    let _ = Store.add(b.view_range(0, end), Delivery { kind: KIND_LINES, now: std.time.wall_ns(), extra: if about.contains("zone=") { about.clone() } else { "$about&${zone_here()}" } })?
     r.at += end
     save_note(note, r)?
     r.at < st.len
@@ -245,6 +285,19 @@ test "messages of syslog, with and without their length" {
     assert cut_all("9 <1>a").1 == 0 && cut_all("9").1 == 0 && cut_all("9 ").1 == 0
     assert cut_all("12 monkeys\n2026-12-31 x\n") == (["12 monkeys", "2026-12-31 x"], 24)
     for early in ["1234567", "12345678", "1234567 ", "2 <", " ", ""] { assert cut_all(early).0.len() == 0 }
+}
+
+test "more messages than fit in one request" {
+    assert show_zone(3600) == "+01:00" && show_zone(-12_600) == "-03:30" && show_zone(0) == "+00:00" && parse_zone(show_zone(-12_600)) == .Some(-12_600 * SECOND)
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("syslog")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        provide { Store.Disk(tmp.path().clone()) } {
+            let g = Gathered {}
+            for i in 0..130_000u64 { push_message(mut g.bytes, "<1>$i") }
+            assert g.pass() && g.bytes.len() == 0 && Store.totals().lines == 130_000
+        }
+    }
 }
 
 test "a file is followed over a restart and a rotation" {

@@ -1,7 +1,7 @@
 """Lets the real senders send, each as it comes from its maker, and checks that every line arrives once, with its fields:
 python3 bench/senders.py ./bloodsaw [only these, with commas]
 Needs Docker. The settings below are those that the page Set up shows."""
-import json, os, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.request
+import datetime, json, os, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.request
 
 bin, only, port, slog = sys.argv[1], set(filter(None, (sys.argv[2:] or [''])[0].split(','))), int(os.environ.get('PORT', 7731)), int(os.environ.get('SYSLOG', 7732))
 work = tempfile.mkdtemp(prefix='senders-', dir=os.environ.get('TMP_IN')); os.makedirs(work + '/logs'); os.makedirs(work + '/conf')
@@ -43,7 +43,7 @@ sender('filebeat', 'Filebeat 9.2')
 for n, h in dict(fluentes='Elasticsearch', fluentloki='Loki', fluentsplunk='Splunk', fluentdatadog='Datadog', fluentotel='OpenTelemetry').items(): sender(n, f'Fluent Bit as for {h}')
 for n, h in dict(vectores='Elasticsearch', vectorloki='Loki', vectorsplunk='Splunk', vectordatadog='Datadog').items(): sender(n, f'Vector as for {h}')
 sender('promtail', 'Promtail'); sender('alloy', 'Grafana Alloy'); sender('logstash', 'Logstash 9.2'); sender('dockersplunk', 'Docker’s log driver for Splunk'); sender('dockersyslog', 'Docker’s log driver for syslog, TCP')
-sender('loggertcp', 'logger, RFC 5424 over TCP', 'myapp'); sender('loggerudp', 'logger, RFC 3164 over UDP', 'myapp', may_lose=6); sender('curl', 'curl with a file', 'web')
+sender('loggertcp', 'logger, RFC 5424 over TCP', 'myapp'); sender('loggerudp', 'logger, RFC 3164 over UDP', 'myapp', may_lose=6, now=True); sender('curl', 'curl with a file', 'web')
 sender('follow', 'Bloodsaw itself, --follow')
 
 follow = f'{work}/logs/follow.log'
@@ -110,6 +110,7 @@ try:
             if service and a.get('service') != service: wrong.append(f'the service of line {i} is {a.get("service")}'); break
             if 'host' in more and a.get('host') != more['host']: wrong.append(f'the host of line {i} is {a.get("host")}'); break
             if not more.get('tags', set()) <= set(a['tags']): wrong.append(f'the tags of line {i} are {a["tags"]}'); break
+            if more.get('now') and abs(datetime.datetime.fromisoformat(a['timestamp'].replace('Z', '+00:00')).timestamp() - time.time()) > 600: wrong.append(f'line {i} says {a["timestamp"]}'); break
         bad += bool(wrong); print(f'{"FAIL" if wrong else "ok  "} {how}: {"; ".join(wrong) if wrong else f"{len(got)} of {N} lines, each once, with their fields"}')
         if wrong and os.environ.get('SHOW'): print('     ', json.dumps(got[:2])[:900])
     sys.exit(bool(bad))

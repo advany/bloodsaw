@@ -60,7 +60,7 @@ Without `--public`, nobody needs a key to send lines. With it, Bloodsaw makes on
 
 - **`--keep 30`** forgets lines 30 days after they came. That is also what happens if you leave it out. `--keep 0` keeps them all.
 - **`--max-size 500`** forgets the oldest days when Bloodsaw needs more than 500 GB.
-- **`--free-space 5`** always leaves 5 GB to the rest of the machine. When there is less, the oldest day goes first. If only today is left, Bloodsaw takes no more lines and says so to who sends them, with a request to try again after 30 seconds. Every sender in [the list](senders.md) then keeps its lines and tries again. The page says it too, in red.
+- **`--free-space 5`** always leaves 5 GB to the rest of the machine. When there is less, the oldest day goes first. If only today is left, Bloodsaw takes no more lines and says so to who sends them, with a request to try again after 30 seconds. Every sender in [the list](senders.md) then keeps its lines and tries again, except those that use UDP. The page says it too, in red.
 
 A day is the day on which lines came in, not the day they were written. So old lines that you import today stay for another 30 days.
 
@@ -83,5 +83,6 @@ A day is the day on which lines came in, not the day they were written. So old l
 | `--follow FILE` | Also take the lines that are added to this file. Can be there more than once |
 | `--service`, `--source`, `--host`, `--tags` | What to say about the lines of `--follow` and `import` |
 | `--time-field NAME` | The field of JSON lines that says when they were written, if Bloodsaw doesn't find it by itself |
+| `--zone +01:00` | The time zone of times that don't name theirs. Without it, those of an imported file are in UTC, and those of a followed file in the zone of this machine |
 
 `bloodsaw import FILE…` adds the lines of files while the server is stopped, much faster than over the network. `bloodsaw find "SEARCH"` answers in the terminal, also while the server runs.

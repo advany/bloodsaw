@@ -1,14 +1,16 @@
-/// Which words a block has, noted so shortly that a question can skip the block without opening it. Every word sets eight
+/// Which words a block has, noted so shortly that a question can skip the block without opening it. Every word sets seven
 /// bits somewhere in 32 bytes, and only those 32 bytes have to be read to see whether a word can be there. The notes
-/// never miss a word. About once in a hundred times they say yes to a word that isn't there.
+/// never miss a word. About once in a hundred times they say yes to a word that isn't there. The last four bytes are a
+/// checksum, because a damaged note would hide lines without a word.
 namespace bloodsaw
 
 /// Bytes that belong together.
 pub const BUCKET: u64 = 32
 /// Bits for each word.
-const EACH: u64 = 10
+const EACH: u64 = 11
+const LANES: u64 = 7
 
-const SALTS: [u32; 8] = [0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31]
+const SALTS: [u32; 7] = [0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947]
 
 /// In which bucket the bits of a word are.
 @inline
@@ -41,18 +43,26 @@ pub fn push_notes(mut out: Vec<u8>, hashes: Vec<u64>) -> u64 {
     for h in hashes {
         let b = bucket_of(h, buckets) * 8
         let low = h.to_u32()
-        for k in 0..8u64 { words[b + k] = words[b + k] | 1u32 << (low * SALTS[k] >> 27) }
+        for k in 0..LANES { words[b + k] = words[b + k] | 1u32 << (low * SALTS[k] >> 27) }
     }
     out.reserve(words.len() * 4)
-    for w in words { out.push_u32_le(w) }
+    for b in 0..buckets {
+        let from = out.len()
+        for k in 0..LANES { out.push_u32_le(words[b * 8 + k]) }
+        out.push_u32_le(std.hash.crc32c(out.view_range(from, from + LANES * 4)))
+    }
     buckets
 }
 
-/// Whether a word can be in the block whose bucket this is.
+/// Whether nothing damaged this bucket.
+pub fn is_good(bucket: [u8]) -> bool { std.hash.crc32c(bucket[..LANES * 4]) == std.bytes.load_u32_le(bucket, LANES * 4) }
+
+/// Whether a word can be in the block whose bucket this is. A damaged bucket can't say no.
 @overflow(wrap)
 pub fn is_in(bucket: [u8], hash: u64) -> bool {
+    if !is_good(bucket) { return true }
     let low = hash.to_u32()
-    for k in 0..8u64 { if std.bytes.load_u32_le(bucket, k * 4) >> (low * SALTS[k] >> 27) & 1 == 0 { return false } }
+    for k in 0..LANES { if std.bytes.load_u32_le(bucket, k * 4) >> (low * SALTS[k] >> 27) & 1 == 0 { return false } }
     true
 }
 
@@ -60,7 +70,7 @@ test "the notes know every word, and few others" {
     let hashes: Vec<u64> = [std.hash.mix64(i / 3 + 1) for i in 0..30_000u64]
     let out: Vec<u8> = []
     let buckets = push_notes(mut out, hashes)
-    assert out.len() == buckets * BUCKET && buckets > 370 && buckets < 420
+    assert out.len() == buckets * BUCKET && buckets > 410 && buckets < 460
     let missed: u64 = 0
     let wrong: u64 = 0
     for i in 0..10_000u64 {
@@ -72,5 +82,8 @@ test "the notes know every word, and few others" {
         if is_in(out.view_range(c, c + BUCKET), other) { wrong += 1 }
     }
     assert missed == 0
+    let bad = out.view_range(0, BUCKET).to_vec()
+    bad[3] = bad[3] ^ 4
+    assert !is_good(bad) && is_in(bad, 1) && is_in(bad, 2) && is_in(bad, 3)
     assert wrong < 250
 }

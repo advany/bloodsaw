@@ -16,7 +16,7 @@ pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, D
         let text = match p {
             "/api/v1/validate" => "{\"valid\":true}"
             "/api/v2/logs/events/search" if ask.post => search_events(body_of(req), ask, t0)?
-            "/api/v2/logs/events" if !ask.post => search_events(events_from_address(ask), ask, t0)?
+            "/api/v2/logs/events" if !ask.post => search_events(events_from_address(ask.query)?, ask, t0)?
             "/api/v2/logs/analytics/aggregate" if ask.post => aggregate(body_of(req), ask, t0)?
             "/api/view" if ask.post => view(body_of(req), ask, t0)?
             "/api/fields" => fields_json(ask)?
@@ -144,15 +144,30 @@ priv fn check_options(c: std.json.Cursor) fails { std.json.Bad, Bad } {
 // Datadog's API
 
 /// The same question from an address: `?filter[query]=…&page[limit]=…`.
-priv fn events_from_address(ask: Ask) -> Vec<u8> {
-    let out = "{\"filter\":{\"query\":${std.json.encode(ask.get("filter[query]"))}"
-    for key in ["from", "to"] { if ask.get("filter[$key]").len() > 0 { out.push(",\"$key\":${std.json.encode(ask.get("filter[$key]"))}") } }
-    out.push("}")
-    if ask.get("sort").len() > 0 { out.push(",\"sort\":${std.json.encode(ask.get("sort"))}") }
-    out.push(",\"page\":{\"limit\":${std.num.parse_u64(ask.get("page[limit]")) ?? 10}")
-    if ask.get("page[cursor]").len() > 0 { out.push(",\"cursor\":${std.json.encode(ask.get("page[cursor]"))}") }
-    out.push("}}")
-    std.bytes.of_str(out)
+priv fn events_from_address(query: str) -> Vec<u8> fails { Bad } {
+    let filter: Vec<str> = []
+    let page: Vec<str> = []
+    let sort = ""
+    let at: u64 = 0
+    while at < query.len() {
+        let p = std.url.next_param(query, mut at) catch {
+            NotFound {} => break
+            _ => fail Bad { why: "The address has a % without two digits behind it" }
+        }
+        let value = std.json.encode(p.value)
+        match p.key {
+            "filter[query]" => filter.push("\"query\":$value")
+            "filter[from]" => filter.push("\"from\":$value")
+            "filter[to]" => filter.push("\"to\":$value")
+            "filter[storage_tier]" => filter.push("\"storage_tier\":$value")
+            "filter[indexes]" => filter.push("\"indexes\":[${std.text.join([std.json.encode(x) for x in p.value.split(",")], ",")}]")
+            "page[limit]" => page.push("\"limit\":${std.num.parse_u64(p.value) ?? fail Bad { why: "page[limit] is a number, and not ${p.value}" }}")
+            "page[cursor]" => page.push("\"cursor\":$value")
+            "sort" => sort = ",\"sort\":$value"
+            _ => fail Bad { why: "Bloodsaw doesn't know ${p.key} in the address of a search" }
+        }
+    }
+    std.bytes.of_str("{\"filter\":{${std.text.join(filter, ",")}},\"page\":{${std.text.join(page, ",")}}$sort}")
 }
 
 priv fn ms_since(t0: u64) -> str {
@@ -644,6 +659,14 @@ test "times that are too large" {
         assert got.is_none()
     }
     assert span("1428w")? == 9_996 * DAY_NS && span("250")? == 250 * MS
+}
+
+priv fn in_address(s: str) -> str { std.text.from_utf8_lossy(events_from_address(s) ?? std.bytes.of_str("refused")) }
+
+test "a search in an address" {
+    assert in_address("") == "{\"filter\":{},\"page\":{}}"
+    assert in_address("filter%5Bquery%5D=status%3Aerror&filter[from]=now-1h&page[limit]=5&sort=timestamp&filter[indexes]=main,*") == "{\"filter\":{\"query\":\"status:error\",\"from\":\"now-1h\",\"indexes\":[\"main\",\"*\"]},\"page\":{\"limit\":5},\"sort\":\"timestamp\"}"
+    for bad in ["query=x", "filter[qeury]=x", "page[limit]=many", "page[size]=5", "filter[query]=%zz"] { assert in_address(bad) == "refused" }
 }
 
 test "times in questions" {

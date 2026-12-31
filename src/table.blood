@@ -120,7 +120,7 @@ pub fn Table.put(mut t: Table, col: u64, tag: u8, text: [u8]) {
     t.entry.clear()
     t.entry.push(tag)
     let start = t.cols[col].vars.len().to_u32()
-    if t.cols[col].split { let _ = split(text, mut t.entry, mut t.cols[col].vars) } else { t.entry.push_bytes(text) }
+    if t.cols[col].split { let _ = split_in(text, tag == TAG_JSON, mut t.entry, mut t.cols[col].vars) } else { t.entry.push_bytes(text) }
     let last = t.cols[col].last
     let code = if last != 0 && std.bytes.eq(t.cols[col].dict.entry(last.to_u64()), t.entry) { last } else { t.cols[col].dict.intern(t.entry).to_u16() }
     t.cols[col].last = code
@@ -152,7 +152,7 @@ priv fn Column.split_up(mut c: Column) {
         let from = words.len()
         entry.clear()
         entry.push(value[0])
-        let _ = split(value[1..], mut entry, mut words)
+        let _ = split_in(value[1..], value[0] == TAG_JSON, mut entry, mut words)
         codes.push(c.dict.intern(entry).to_u16())
         places.push((from, words.len()))
     }

@@ -100,6 +100,7 @@ priv struct Broken { blocks: Vec<(BlockRef, str)> }
 
 /// A field with more different values than this can't be grouped by.
 const MOST_GROUPS: u64 = 1_000_000
+const TOO_MANY_GROUPS: str = "There are more than a million different groups. Group by fewer fields, or by a field with fewer values"
 const MOST_PATTERNS: u64 = 100_000
 
 /// A number with the digits 0 to 9 and a to z.
@@ -125,6 +126,8 @@ pub fn LineId.parse(s: str) -> Option<LineId> {
     let shard: Option<u64> = try std.num.parse_u64(p[1])
     let gen: Option<u64> = try std.num.parse_u64(p[2])
     let k: Option<u64> = try std.num.parse_u64(p[3])
+    // No line is from after the year 2222.
+    if (ts ?? 0) > 8_000_000_000_000_000_000 { return .None }
     .Some(LineId { ts: ts?.to_i64(), shard: shard?, gen: gen?, k: k? })
 }
 
@@ -293,7 +296,7 @@ priv fn CutState.group(mut s: CutState, at: i64, keys: Vec<(u8, str)>) -> u64 fa
 priv fn CutState.group_named(mut s: CutState, name: [u8]) -> u64 fails { NoAnswer } {
     let g = s.keys.intern(name).to_u64() - 1
     if g >= s.counts.len() {
-        if g >= MOST_GROUPS { fail NoAnswer { why: "There are more than a million different groups. Group by fewer fields, or by a field with fewer values" } }
+        if g >= MOST_GROUPS { fail NoAnswer { why: TOO_MANY_GROUPS } }
         s.counts.push(0)
         for i in 0..s.tallies.len() { s.tallies[i].grow(g + 1) }
     }
@@ -381,8 +384,14 @@ priv fn Table.lane(mut t: Table, key: str, sel: Vec<u32>) -> Option<Lane> needs 
 
 const FROM_REST: u32 = 0x8000_0000
 
-/// How many ids there can be, plus one, if the lines of a pattern only differ in an id from a pool. Otherwise 0.
+/// How many ids there can be, plus one, if the lines of a pattern only differ in an id from a pool. Otherwise 0, and also if
+/// the pool is much larger than the pattern has lines.
 priv fn Table.ids_in(t: Table, col: u64, code: u64) -> u64 {
+    let n = t.ids_of(col, code)
+    if n > t.cols[col].counts[code - 1].to_u64() * 8 { 0 } else { n }
+}
+
+priv fn Table.ids_of(t: Table, col: u64, code: u64) -> u64 {
     if t.cols[col].counts[code - 1] == 0 || t.cols[col].first[code - 1] == 0 || count_holes(t.cols[col].dict.entry(code)) != 1 { return 0 }
     let s = t.cols[col].first[code - 1].to_u64() - 1
     let kind = t.cols[col].streams[s].kind
@@ -943,12 +952,14 @@ priv fn answer_without(q: Question, bad: Vec<(BlockRef, str)>) -> Answer needs {
     })
     let state = q.new_state()
     let gens: Vec<u64> = Vec.filled(SHARDS, 0)
+    let states: Vec<State> = []
     for (s, seen) in move hot {
         q.merge(mut state, s)
         for (i, gen, rows) in seen {
             gens[i] = gen
             a.scanned += rows
         }
+        states.push(move s)
     }
     let blocks = Store.blocks(q.from, q.to, gens)
     if bad.len() > 0 { blocks.retain({ b => !bad.any({ x => x.0.info.shard == b.info.shard && x.0.info.gen == b.info.gen }) }) }
@@ -981,7 +992,10 @@ priv fn answer_without(q: Question, bad: Vec<(BlockRef, str)>) -> Answer needs {
         s
     })
     close_files(move files)
-    for s in move cold { q.merge(mut state, s) }
+    for s in move cold {
+        q.merge(mut state, s)
+        states.push(move s)
+    }
     if state.failed is .Some(why) { fail NoAnswer { why: why.clone() } }
     if state.broken.len() > 0 { fail Broken { blocks: state.broken.clone() } }
     a.total = state.total
@@ -989,8 +1003,10 @@ priv fn answer_without(q: Question, bad: Vec<(BlockRef, str)>) -> Answer needs {
     let picks = std.mem.take(mut state.picks)
     a.lines = read_picks(move picks)?
     for i in 0..q.cuts.len() {
-        a.different.push(state.cuts[i].counts.len())
-        a.cuts.push(finish_cut(q.cuts[i], state.cuts[i]))
+        let (groups, n) = q.join_cut(states, i, width)
+        if n > MOST_GROUPS { fail NoAnswer { why: TOO_MANY_GROUPS } }
+        a.different.push(n)
+        a.cuts.push(move groups)
     }
     if q.patterns {
         a.silent = state.patterns.silent
@@ -1006,19 +1022,83 @@ priv fn Question.merge(q: Question, mut into: State, s: State) {
     for b in s.broken { into.broken.push(b.clone()) }
     for p in s.picks { into.picks.push(p.clone()) }
     q.sort_picks(mut into.picks)
-    for i in 0..s.cuts.len() {
-        for k in 0..s.cuts[i].counts.len() {
-            let g = into.cuts[i].keys.intern(s.cuts[i].keys.entry(k + 1)).to_u64() - 1
-            if g >= into.cuts[i].counts.len() {
-                into.cuts[i].counts.push(0)
-                for m in 0..into.cuts[i].tallies.len() { into.cuts[i].tallies[m].grow(g + 1) }
-            }
-            into.cuts[i].counts[g] += s.cuts[i].counts[k]
-            for m in 0..s.cuts[i].tallies.len() { into.cuts[i].tallies[m].absorb(g, s.cuts[i].tallies[m], k) }
-        }
-        if into.cuts[i].counts.len() > MOST_GROUPS { into.failed = .Some("There are more than a million different groups. Group by fewer fields, or by a field with fewer values") }
-    }
     into.patterns.absorb(s.patterns)
+}
+
+/// With more groups or values than this, all cores put them together.
+const MANY: u64 = 20_000
+
+/// How the cores share what has to be put together: every core does some of the groups, or some of the values that have to be
+/// counted if they are different.
+@derive(Copy, Eq)
+priv enum Share { Nothing, Groups, Values }
+
+/// Puts together what every thread found about one cut. Returns the groups, and how many there really are.
+priv fn Question.join_cut(q: Question, states: Vec<State>, i: u64, width: u64) -> (Vec<Group>, u64) needs { std.tasks.Tasks } {
+    let groups: u64 = 0
+    let values: Option<u64> = .Some(0)
+    for s in states {
+        groups += s.cuts[i].counts.len()
+        for t in s.cuts[i].tallies { values = if values is .Some(a) && t.values() is .Some(b) { .Some(a + b) } else { .None } }
+    }
+    // Very many values would need too much memory. Then they are estimated, one thread after the other.
+    let share: Share = if width == 1 { .Nothing } else if groups > MANY { .Groups } else if values is .Some(n) && n > MANY && n < 5_000_000 { .Values } else { .Nothing }
+    let parts = if share == .Nothing { 1 } else { width }
+    let made = std.tasks.for_n_bounded(parts, width, { p =>
+        let into = CutState { tallies: [Tally.new(m) for m in q.cuts[i].measures] }
+        for s in states { into.absorb(s.cuts[i], share, p, parts) }
+        if share == .Groups { (finish_cut(q.cuts[i], into), into.counts.len(), CutState {}) } else { (Vec.new<Group>(), into.counts.len(), into) }
+    })
+    if share == .Groups {
+        let all: Vec<Group> = []
+        let n: u64 = 0
+        for (some, k, _) in move made {
+            for g in move some { all.push(move g) }
+            n += k
+        }
+        order_groups(q.cuts[i], mut all, n)
+        return (all, n)
+    }
+    let whole = std.mem.replace(mut made[0].2, CutState {})
+    for p in 1..parts { for m in 0..whole.tallies.len() { whole.tallies[m].count_more(made[p].2.tallies[m]) } }
+    (finish_cut(q.cuts[i], whole), whole.counts.len())
+}
+
+/// Adds what another thread found, or this core's part of that.
+@overflow(wrap)
+priv fn CutState.absorb(mut into: CutState, s: CutState, share: Share, part: u64, parts: u64) {
+    for k in 0..s.counts.len() {
+        let h = s.keys.hash_of(k + 1)
+        if share == .Groups && h.to_u64() * parts >> 32 != part { continue }
+        let g = into.keys.intern_as(s.keys.entry(k + 1), h).to_u64() - 1
+        if g >= into.counts.len() {
+            into.counts.push(0)
+            for m in 0..into.tallies.len() { into.tallies[m].grow(g + 1) }
+        }
+        into.counts[g] += s.counts[k]
+        for m in 0..s.tallies.len() {
+            if share == .Values && s.tallies[m].kind == .Different { into.tallies[m].absorb_part(g, s.tallies[m], k, part, parts) } else if share != .Values || part == 0 { into.tallies[m].absorb(g, s.tallies[m], k) }
+        }
+    }
+}
+
+/// Puts groups from several cores in order, and keeps only as many as are wanted.
+priv fn order_groups(c: Cut, mut all: Vec<Group>, n: u64) {
+    if c.most > 0 && c.step == 0 && c.by.len() == 1 && n > c.most {
+        all.sort_by { a, b => if c.goes_first(a, b) { .Less } else if c.goes_first(b, a) { .Greater } else { .Equal } }
+        all.truncate(c.most)
+        return
+    }
+    all.sort_by { a, b => a.at.cmp(b.at).then(b.count.cmp(a.count)).then(cmp_keys(a.keys, b.keys)) }
+}
+
+/// The same order as in `first_groups`.
+priv fn Cut.goes_first(c: Cut, a: Group, b: Group) -> bool {
+    let names = a.keys[0].1.cmp(b.keys[0].1)
+    if c.first.by_name { return names == (if c.first.down { Ordering.Greater } else { Ordering.Less }) }
+    let x: f64 = if c.first.measure is .Some(m) { a.values[m] ?? 0.0 } else { a.count.to_f64() }
+    let y: f64 = if c.first.measure is .Some(m) { b.values[m] ?? 0.0 } else { b.count.to_f64() }
+    if x != y { (x > y) == c.first.down } else if a.count != b.count { a.count > b.count } else { names == .Less }
 }
 
 /// The groups of a cut, the largest first. With steps of time, they are in the order of time.
@@ -1158,4 +1238,38 @@ pub fn find_line(id: LineId) -> Option<Line> needs { Store, std.sys.Fs, std.task
     let q = Question { from: id.ts, to: id.ts + 1, lines: 10_000, total: false }
     for l in answer(q)?.lines { if l.id == id { return .Some(l.clone()) } }
     .None
+}
+
+priv fn show_groups(list: Vec<Group>) -> str { std.text.join(["${g.keys[0].1} ${g.count} ${std.text.join(["${v ?? -1.0}" for v in g.values], " ")}" for g in list], "\n") }
+
+test "groups that several cores put together are the same" {
+    provide { std.tasks.PoolTasks } {
+        let q = Question { filter: .All, from: 0, to: 1 }
+        let many = Measure { kind: .Different, field: "" }
+        q.cuts.push(Cut { by: ["@a"], measures: [many.clone(), Measure { kind: .Min, field: "" }], most: 50, first: First { measure: .Some(1), down: false, by_name: false } })
+        q.cuts.push(Cut { by: ["@a"], measures: [many.clone()] })
+        q.cuts.push(Cut { by: ["@b"], measures: [Measure { kind: .Sum, field: "" }, many.clone()] })
+        let states: Vec<State> = []
+        for s in 0..4u64 {
+            let one = q.new_state()
+            for i in 0..15_000u64 {
+                let v = std.hash.mix64(s * 100_000 + i) % 30_000
+                for k in 0..3u64 {
+                    let g = one.cuts[k].group(0, [(TAG_STR, if k < 2 { "v$v" } else { "${i % 3}" })])?
+                    one.cuts[k].counts[g] += 1
+                    for m in 0..one.cuts[k].tallies.len() {
+                        if q.cuts[k].measures[m].kind == .Different { one.cuts[k].tallies[m].see(g, std.hash.mix64(if k < 2 { i % 7 } else { v })) } else { one.cuts[k].tallies[m].add(g, (i + s).to_f64()) }
+                    }
+                }
+            }
+            states.push(move one)
+        }
+        for k in 0..3u64 {
+            let (a, n) = q.join_cut(states, k, 1)
+            let (b, m) = q.join_cut(states, k, 4)
+            assert n == m && show_groups(a) == show_groups(b)
+            if k == 0 { assert a.len() == 50 && n > 20_000 && a[0].values[1] == .Some(0.0) }
+            if k == 2 { assert n == 3 && (a[0].values[1] ?? 0.0) > 10_000.0 }
+        }
+    }
 }

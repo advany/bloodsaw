@@ -43,6 +43,8 @@ pub struct Draft {
     pub look_for_time: bool = false
     /// The name of the field that says when the line was written, if somebody told, with its @.
     pub time_field: str = ""
+    /// Nanoseconds east of UTC, for times that don't name their zone.
+    pub zone: i64 = 0
     /// Fields that found no column, because there are so many different ones.
     priv more: std.bytes.Bytes = std.bytes.Bytes.new()
     priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -197,6 +199,113 @@ priv fn Draft.enter(mut d: Draft, name: [u8]) -> u64 {
 
 /// The value of the field that `path` names.
 priv fn Draft.value(mut d: Draft, mut t: Table, tag: u8, text: [u8]) {
+    if tag == TAG_NUM && !is_number(text) {
+        let plain: Vec<u8> = []
+        if plain_number(text, mut plain) { d.put_value(mut t, tag, plain) } else { d.put_value(mut t, tag, text) }
+        return
+    }
+    if tag == TAG_JSON && is_untidy(text) {
+        // JSON can write é as \u00e9, / as \/ and a million as 1e6. Here it is written in one way, so that a search finds it.
+        let tidy = std.bytes.Bytes.new()
+        let p = std.json.Pull.new(text)
+        let done: Option<()> = try push_tidy(mut p, mut tidy)
+        if done is .Some(_) { d.put_value(mut t, tag, tidy) } else { d.put_value(mut t, tag, text) }
+        return
+    }
+    d.put_value(mut t, tag, text)
+}
+
+/// Writes the next value again, with every text as this program writes it.
+priv fn push_tidy(mut p: std.json.Pull, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Str => {
+            let text = std.bytes.Bytes.new()
+            let s = p.read_str_bytes(mut text)?
+            std.json.push_str_bytes(mut out, s)
+        }
+        .Array => {
+            out.push_byte('[')
+            let n: u64 = 0
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(k) {
+                if n > 0 { out.push_byte(',') }
+                // 1,2 is one word, and 1, 2 are two.
+                if n > 0 && k is .Number { out.push_byte(' ') }
+                n += 1
+                push_tidy(mut p, mut out)?
+            }
+            out.push_byte(']')
+        }
+        .Object => {
+            out.push_byte('{')
+            let n: u64 = 0
+            let key = std.bytes.Bytes.new()
+            p.enter_object()?
+            while p.next_field_key_bytes(mut key)? is .Some(name) {
+                if n > 0 { out.push_byte(',') }
+                n += 1
+                std.json.push_str_bytes(mut out, name)
+                out.push_byte(':')
+                push_tidy(mut p, mut out)?
+            }
+            out.push_byte('}')
+        }
+        _ => {
+            let raw = p.read_raw()?
+            let text = std.bytes.trim_ascii(raw)
+            let plain: Vec<u8> = []
+            out.push_bytes(if plain_number(text, mut plain) { plain.view_of() } else { text })
+        }
+    }
+}
+
+/// Whether there is a backslash in JSON, or maybe a number like `1.5e+30`, or two numbers with only a comma between them.
+@overflow(wrap)
+priv fn is_untidy(s: [u8]) -> bool {
+    if s.len() < 3 { return false }
+    for i in 1..s.len() - 1 {
+        let c = s[i]
+        if c == '\\' { return true }
+        if (c == ',' || c | 32 == 'e') && s[i - 1] >= '0' && s[i - 1] <= '9' && (s[i + 1] >= '0' && s[i + 1] <= '9' || c != ',' && (s[i + 1] == '+' || s[i + 1] == '-')) { return true }
+    }
+    false
+}
+
+/// Writes `2.50E+3` as `2500`, to the last digit. Returns whether it was such a number, and doesn't get too long.
+priv fn plain_number(s: [u8], mut out: Vec<u8>) -> bool {
+    let e: u64 = 0
+    while e < s.len() && s[e] | 32 != 'e' { e += 1 }
+    if s.len() > 40 || e + 1 >= s.len() || !is_any_number(s) { return false }
+    let shift: Option<i64> = try std.num.parse_i64(std.text.from_utf8_lossy(if s[e + 1] == '+' { s[e + 2..] } else { s[e + 1..] }))
+    let by = shift ?? 1000
+    if by > 30 || by < -30 { return false }
+    // All digits after each other, and how many of them come before the point.
+    let digits: Vec<u8> = []
+    let before: i64 = by
+    let point = false
+    for c in s[..e] { if c == '.' { point = true } else if c != '-' {
+        digits.push(c)
+        if !point { before += 1 }
+    } }
+    let all: Vec<u8> = []
+    for _ in before..0 { all.push('0') }
+    all.push_bytes(digits)
+    let whole: u64 = if before < 0 { 0 } else { before.to_u64() }
+    while all.len() < whole { all.push('0') }
+    let from: u64 = 0
+    while from + 1 < whole && all[from] == '0' { from += 1 }
+    let to = all.len()
+    while to > whole && all[to - 1] == '0' { to -= 1 }
+    if s[0] == '-' { out.push('-') }
+    if whole == 0 { out.push('0') } else { out.push_bytes(all.view_range(from, whole)) }
+    if to > whole {
+        out.push('.')
+        out.push_bytes(all.view_range(whole, to))
+    }
+    true
+}
+
+priv fn Draft.put_value(mut d: Draft, mut t: Table, tag: u8, text: [u8]) {
     let col = if t.cols.len() < MAX_COLUMNS { t.column(d.prev, d.path) } else {
         // No new names any more. Those that are known have their column.
         match t.find(std.text.from_utf8_lossy(d.path)) {
@@ -212,7 +321,7 @@ priv fn Draft.value(mut d: Draft, mut t: Table, tag: u8, text: [u8]) {
     }
     d.prev = col
     let role = t.cols[col].role
-    if d.time_field.len() > 0 && !d.timed && t.cols[col].key == d.time_field && parse_time(text, d.now) is .Some(ts) { d.time(mut t, ts) }
+    if d.time_field.len() > 0 && !d.timed && t.cols[col].key == d.time_field && parse_time_in(text, d.now, d.zone) is .Some(ts) { d.time(mut t, ts) }
     if role != .Keep && d.known(mut t, role, tag, text) { return }
     t.put(col, tag, text)
 }
@@ -226,9 +335,12 @@ priv fn Draft.known(mut d: Draft, mut t: Table, role: Role, tag: u8, text: [u8])
             true
         }
         .Status => {
-            // `"status": 200` is about something else.
-            if d.status.len() == 0 && tag != TAG_JSON && tag != TAG_BOOL && level_in(text) is .Some(s) { d.status = s }
-            std.bytes.eq(d.path, "@status") && d.status.len() > 0 && tag == TAG_STR
+            let own = std.bytes.eq(d.path, "@status")
+            // `"status": 200` and `"status": "shipped"` are about something else. Whatever says more than the status stays.
+            let says: Option<str> = if tag == TAG_JSON || tag == TAG_BOOL { .None } else if own { known_status(text) } else { level_in(text) }
+            let .Some(s) = says else { return false }
+            if d.status.len() == 0 { d.status = s.clone() }
+            own && tag == TAG_STR && d.status == s && same_letters(std.bytes.trim_ascii(text), s)
         }
         .Service | .Source | .Host => {
             let at = if role == .Service { COL_SERVICE } else if role == .Source { COL_SOURCE } else { COL_HOST }
@@ -238,7 +350,7 @@ priv fn Draft.known(mut d: Draft, mut t: Table, role: Role, tag: u8, text: [u8])
         }
         .Time => {
             if d.timed || tag == TAG_JSON || tag == TAG_BOOL { return false }
-            let .Some(ts) = parse_time(text, d.now) else { return false }
+            let .Some(ts) = parse_time_in(text, d.now, d.zone) else { return false }
             d.time(mut t, ts)
             d.timed
         }
@@ -249,6 +361,13 @@ priv fn Draft.known(mut d: Draft, mut t: Table, role: Role, tag: u8, text: [u8])
         }
         .Keep => false
     }
+}
+
+/// The same, but only for words that can't mean anything else.
+pub fn known_status(text: [u8]) -> Option<str> {
+    let s = std.bytes.trim_ascii(text)
+    if s.len() == 1 && s[0] >= '0' && s[0] <= '7' || same_letters(s, "OK") || same_letters(s, "SUCCESS") { return .Some(status_of(std.text.from_utf8_lossy(s))) }
+    level_word(s)
 }
 
 /// How bad a line is, if the text says that. Numbers are those of syslog, or 10 to 60 as pino and bunyan write them.
@@ -343,7 +462,7 @@ priv fn Draft.read_text(mut d: Draft, mut t: Table, text: [u8]) {
     if d.look_for_time && !d.timed {
         if text.len() > 0 && (text[0] == '[' || text[0] == '<') { from = 1 }
         if time_at(text, from, d.now) is .Some(f) {
-            d.time(mut t, f.ts)
+            d.time(mut t, if f.zoned { f.ts } else { f.ts - d.zone })
             from = f.end
         } else if time_of_word(text) is .Some(ts) { d.time(mut t, ts) }
     }
@@ -595,15 +714,31 @@ pub fn line_text(t: Table, row: u64) -> str {
 
 test "a JSON message becomes the fields of the line" {
     let t = make("{\"level\":\"error\",\"msg\":\"it broke\",\"time\":\"2026-12-31T09:00:00Z\",\"http\":{\"status_code\":500,\"ok\":false,\"tags\":[1,2]},\"service\":\"web\",\"n\":null,\"dd\":{\"trace_id\":\"77\"}}")
-    assert line_text(t, 0) == "@http.ok=false @http.status_code=500# @http.tags=[1,2] @level=error message=it broke service=web status=error trace_id=77"
+    assert line_text(t, 0) == "@http.ok=false @http.status_code=500# @http.tags=[1, 2] @level=error message=it broke service=web status=error trace_id=77"
     assert show_time(t.ts[0]) == "2026-12-31T09:00:00.000Z"
     // A status that is a number of HTTP is not how bad the line is.
     assert line_text(make("{\"status\":200,\"message\":\"ok\"}"), 0) == "@status=200# message=ok status=info"
-    assert line_text(make("{\"status\":\"warning\",\"level\":30}"), 0) == "@level=30# status=warn"
+    assert line_text(make("{\"status\":\"warning\",\"level\":30}"), 0) == "@level=30# @status=warning status=warn"
+    assert line_text(make("{\"status\":\"Error\",\"level\":30}"), 0) == "@level=30# status=error"
     assert line_text(make("{\"level\":50,\"time\":1798711872345,\"msg\":\"pino\"}"), 0) == "@level=50# message=pino status=error"
     // JSON in the text of JSON, as Docker writes it.
     assert line_text(make("{\"log\":\"{\\\"level\\\":\\\"warn\\\",\\\"message\\\":\\\"inner\\\"}\",\"stream\":\"stderr\"}"), 0) == "@level=warn @stream=stderr message=inner status=warn"
+    // A word that says how bad it is goes to the status, and any other stays a field.
+    assert line_text(make("{\"level\":\"info\",\"status\":\"shipped\",\"message\":\"order\"}"), 0) == "@level=info @status=shipped message=order status=info"
+    assert line_text(make("{\"status\":\"shipped\",\"message\":\"ERROR: no\"}"), 0) == "@status=shipped message=ERROR: no status=error"
+    assert line_text(make("{\"level\":\"info\",\"status\":\"Warning\",\"message\":\"x\"}"), 0) == "@level=info @status=Warning message=x status=info"
+    // One way to write JSON.
+    assert line_text(make("{\"a\":[\"caf\\u00e9\", \"\\ud83d\\ude00\", \"x\\/y\", \"q\\\"\\n\", 1.50, {\"\\u0062\":null}]}"), 0) == "@a=[\"café\",\"😀\",\"x/y\",\"q\\\"\\n\", 1.50,{\"b\":null}] status=info"
     assert line_text(make("{\"half\": "), 0) == "message={\"half\":  status=info" && make("{}").rows() == 0
+}
+
+test "numbers with an exponent" {
+    for (s, want) in [("1e6", "1000000"), ("2.50E+3", "2500"), ("1.5e-7", "0.00000015"), ("-12.345e1", "-123.45"), ("0.5e1", "5"), ("0e5", "0"), ("12e0", "12"), ("1.20e1", "12"), ("100e-2", "1"), ("0.001e2", "0.1"), ("1e30", "1000000000000000000000000000000"), ("1e31", ""), ("5", ""), ("1e", ""), ("x1e5", ""), ("1e99999999999999999999", "")] {
+        let out: Vec<u8> = []
+        let done = plain_number(s, mut out)
+        assert done == (want != "") && std.text.from_utf8_lossy(out) == want
+    }
+    assert line_text(make("{\"n\":1E3,\"m\":1e300,\"l\":[\"1e3\",2e1,{\"a\":1.5e+1}]}"), 0) == "@l=[\"1e3\", 20,{\"a\":15}] @m=1e300# @n=1000# status=info"
 }
 
 test "text says how bad it is, and when it was written" {

@@ -570,12 +570,14 @@ pub fn Stream.push_word(s: Stream, k: u64, pools: Vec<Pool>, mut out: std.bytes.
     }
 }
 
-/// The same, by the head of a stream.
-pub fn needs_pools(head: [u8]) -> bool {
-    if head[0] == POOLED { return true }
-    if head[0] != SHAPE { return false }
+/// Which pools the words of a stream are in, by its head.
+pub fn pools_of(head: [u8]) -> Vec<u64> {
+    if head[0] == POOLED { return [head[1].to_u64()] }
+    if head[0] != SHAPE { return [] }
     let words = Words {}
-    parts_in(head, 0, mut words).any({ p => p.pool > 0 })
+    let out: Vec<u64> = []
+    for p in parts_in(head, 0, mut words) { if p.pool > 0 { out.push(p.pool - 1) } }
+    out
 }
 
 /// Whether its words are in a pool.
@@ -593,8 +595,18 @@ pub fn Stream.is_number(s: Stream) -> bool {
 
 @inline
 pub fn Stream.number(s: Stream, k: u64, pools: Vec<Pool>) -> f64 {
-    if s.kind == FRACTION { s.parts[0].numbers[k].to_f64() / POWERS[s.digits].to_f64() } else { s.parts[0].value(k, pools).to_f64() }
+    if s.kind != FRACTION { return s.parts[0].value(k, pools).to_f64() }
+    let x = s.parts[0].numbers[k]
+    // Dividing is only exact as long as both numbers are.
+    if x < EXACT { return x.to_f64() / POWERS[s.digits].to_f64() }
+    let text = std.bytes.Bytes.new()
+    s.push_word(k, pools, mut text)
+    let read: Option<f64> = try std.num.parse_f64(text.to_str() ?? "")
+    read ?? x.to_f64() / POWERS[s.digits].to_f64()
 }
+
+/// Every whole number below this one is exactly itself as an f64.
+const EXACT: u64 = 9_007_199_254_740_992
 
 // ---------------------------------------------------------------------------------------------------------
 // Finding a word
@@ -763,11 +775,55 @@ pub fn glance(head: [u8], text: [u8], whole: bool, loose: bool, pools: Vec<Pool>
             if !whole { return .Look }
             let codes: Vec<u64> = []
             pools[head[1].to_u64()].codes_of(text, loose, mut codes)
-            if codes.len() == 0 { .No } else { .Numbers([[(c, c) for c in codes]]) }
+            let at: u64 = 2
+            let packing = read_packing(head, mut at)
+            let here: Vec<(u64, u64)> = []
+            for c in codes { if can_have(packing, c, c) { here.push((c, c)) } }
+            if here.len() == 0 { .No } else { .Numbers([here]) }
         }
         HEX => if whole && text.len() != head[2].to_u64() || text.len() > head[2].to_u64() { .No } else { .Look }
         _ => .Look
     }
+}
+
+/// Whether the first number of a `SHAPE` says at once that a word isn't there. Mostly it does, and this needs no memory.
+@overflow(wrap)
+pub fn is_elsewhere(head: [u8], text: [u8], whole: bool, loose: bool, pools: Vec<Pool>) -> bool {
+    if head[0] != SHAPE { return false }
+    let at: u64 = 2
+    let len = read_len(head, mut at)
+    let first = head[at..at + len]
+    if loose && (is_high(first) || is_high(text)) { return false }
+    if text.len() <= len { return whole || !equal(first[..text.len()], text, loose) }
+    if !equal(first, text[..len], loose) { return true }
+    at += len
+    for _ in 0..head[1] {
+        let skip = read_len(head, mut at)
+        at += skip
+    }
+    let to = len
+    let x: u64 = 0
+    while to < text.len() && is_digit(text[to]) {
+        if to - len == 19 { return true }
+        x = x * 10 + (text[to] - '0').to_u64()
+        to += 1
+    }
+    let digits = to - len
+    if digits == 0 { return true }
+    let width = head[at].to_u64()
+    let pool = head[at + 1].to_u64()
+    at += 2
+    let packing = read_packing(head, mut at)
+    if pool == 0 && packing.has_steps() { return false }
+    let low = if pool > 0 { pools[pool - 1].low } else { packing.base }
+    let high = if pool > 0 { pools[pool - 1].high } else { packing.top() }
+    if whole || to < text.len() { return width > 0 && digits != width || x < low || x > high }
+    if width > 0 { return digits > width || x * POWERS[width - digits] > high || x * POWERS[width - digits] + (POWERS[width - digits] - 1) < low }
+    for k in 0..=19 - digits {
+        if x * POWERS[k] > high { return true }
+        if x * POWERS[k] + (POWERS[k] - 1) >= low { return false }
+    }
+    true
 }
 
 /// What the head of a stream says about a test, if it has the words.
@@ -814,7 +870,8 @@ pub fn test_in(head: [u8], b: [u8], n: u64, pools: Vec<Pool>, mut hits: Bits, go
     let words = Words {}
     if head[0] == SHAPE {
         let parts = parts_in(head, n, mut words)
-        if parts.len() == 1 && parts[0].pool > 0 { return test_codes(read_planes(b, 0, n, parts[0].packing), words.at(0), words.at(1), pools[parts[0].pool - 1], mut hits, good) }
+        // With zeros in front, a number has to be written out with its zeros.
+        if parts.len() == 1 && parts[0].pool > 0 && parts[0].width == 0 { return test_codes(read_planes(b, 0, n, parts[0].packing), words.at(0), words.at(1), pools[parts[0].pool - 1], mut hits, good) }
     }
     if head[0] == POOLED {
         let at: u64 = 2
@@ -902,11 +959,15 @@ priv fn numbers_for(words: Words, parts: Vec<Packed>, text: [u8], whole: bool, l
 /// Whether a list of packed numbers can have one between these two. Of numbers that go in steps, nobody knows.
 @overflow(wrap)
 priv fn can_have(p: Packing, low: u64, high: u64) -> bool {
-    if p.has_steps() { return true }
+    p.has_steps() || high >= p.base && low <= p.top()
+}
+
+/// The largest number that can be there, if they don't go in steps.
+@overflow(wrap)
+priv fn Packing.top(p: Packing) -> u64 {
     let bits = p.width() * 8
     let size = if bits >= 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
-    let top = if p.base > std.u64.MAX - size { std.u64.MAX } else { p.base + size }
-    high >= p.base && low <= top
+    if p.base > std.u64.MAX - size { std.u64.MAX } else { p.base + size }
 }
 
 /// Leaves only the lines whose number is in one of these ranges. Returns whether any are left. With `places` the numbers
@@ -983,6 +1044,7 @@ priv fn stream_test(words: [str]) -> (u8, u64) {
         if i % 9 == 0 { for end in 1..=words[i].len() {
             let start = std.text.lower(words[i])[..end].clone()
             let same = Bits.new(n)
+            if is_elsewhere(head, start, false, true, t.pools) || end == words[i].len() && is_elsewhere(head, start, true, true, t.pools) { return (91, i) }
             let any = find_in(head, out, n, start, false, true, glance(head, start, false, true, t.pools, mut memo), t.pools, mut same)
             let plain = Bits.new(n)
             let _ = test_in(head, out, n, t.pools, mut plain, { x => std.text.lower(std.text.from_utf8_lossy(x)).starts_with(start) })
@@ -991,6 +1053,7 @@ priv fn stream_test(words: [str]) -> (u8, u64) {
     }
     for other in ["5nothing", "0", "00", "9999999999999999999", "99999999999999999999999", "10.0.0", "10.0.0.0.0", "1", "x", "10.0.1.", "a1", "part0"] { for whole in [true, false] {
         let some = Bits.new(n)
+        if is_elsewhere(head, other, whole, true, t.pools) && !(glance(head, other, whole, true, t.pools, mut memo) is .No) { return (92, 0) }
         let any = find_in(head, out, n, other, whole, true, glance(head, other, whole, true, t.pools, mut memo), t.pools, mut some)
         for k in 0..n { if some.get(k) != (if whole { std.text.lower(words[k]) == other } else { std.text.lower(words[k]).starts_with(other) }) { return (94, k) } }
         if any != (some.count() > 0) { return (93, 0) }
@@ -1017,6 +1080,48 @@ test "every kind of word comes back, and can be found" {
     assert stream_test(["${i}${if i % 2 == 0 { "x" } else { "yz" }}" for i in 0..100u64]).0 == TEXT
     assert stream_test(["007", "7", "07"]).0 == TEXT
     assert stream_test(["99999999999999999999${i}" for i in 0..50u64]).0 == POOLED
+}
+
+test "long numbers and ids that only look alike" {
+    // The places in the pool of the second hole are from 300 on, so its bytes count from there.
+    let t = StreamTools {}
+    let all: Vec<str> = [std.enc.hex_str(std.hash.blake3("$i"))[..32].clone() for i in 0..900u64]
+    let first = Words {}
+    for i in 0..300u64 { first.push(all[i]) }
+    let second = Words {}
+    for i in 0..250u64 { second.push(all[300 + i]) }
+    let head: Vec<u8> = []
+    let out: Vec<u8> = []
+    push_stream(mut head, mut out, first, false, mut t)
+    head.clear()
+    out.clear()
+    push_stream(mut head, mut out, second, false, mut t)
+    let memo: Vec<Asked> = []
+    for i in 0..550u64 {
+        let hits = Bits.new(250)
+        let any = find_in(head, out, 250, all[i], true, false, glance(head, all[i], true, false, t.pools, mut memo), t.pools, mut hits)
+        assert any == (i >= 300) && hits.count() == (if i >= 300 { 1 } else { 0 })
+    }
+    // Long numbers with zeros in front.
+    let zeros: Vec<str> = ["00${10_000_000_000_000 + std.hash.mix64(i) % 80_000_000_000_000}" for i in 0..200u64]
+    assert stream_test(zeros).0 == SHAPE
+    let w = Words {}
+    for z in zeros { w.push(z) }
+    head.clear()
+    out.clear()
+    push_stream(mut head, mut out, w, false, mut t)
+    let hits = Bits.new(200)
+    let _ = test_in(head, out, 200, t.pools, mut hits, { x => x.starts_with("00") })
+    assert hits.count() == 200
+    // Numbers as programs write them come back as the same number.
+    let floats: Vec<str> = ["${1.0 + (std.hash.mix64(i) >> 11).to_f64() / 9_007_199_254_740_992.0}" for i in 0..500u64]
+    let f = Words {}
+    for x in floats { f.push(x) }
+    head.clear()
+    out.clear()
+    push_stream(mut head, mut out, f, false, mut t)
+    let s = read_stream(head, out, 500)
+    if s.is_number() { for i in 0..500u64 { assert s.number(i, t.pools) == (std.num.parse_f64(floats[i])?) } }
 }
 
 test "the same id in two holes is kept once" {

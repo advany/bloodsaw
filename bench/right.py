@@ -20,11 +20,13 @@ def made_up(n):
         if k < 5:
             d = {'timestamp': iso, 'level': random.choice(['info', 'info', 'INFO', 'warning', 'error', 'debug']), 'msg': random.choice([f'user {random.choice(people)} came from {random.choice(places)}', f'timeout after {random.randrange(90)}ms', 'connection refused', f'Order #{i} is paid']), 'n': i,
                  'http': {'status_code': random.choice([200, 200, 201, 404, 500, 503]), 'method': random.choice(['GET', 'POST']), 'url': f'/api/v{random.randrange(3)}/things/{random.randrange(4000)}'}, 'duration': random.choice([random.randrange(5000), round(random.random() * 100, 3), -random.randrange(50)]), 'usr': {'id': f'u-{random.randrange(9000)}'}}
-            if k == 1: d['tags'] = random.sample(['red', 'Blue', 'green', 'x y'], random.randrange(3)); d['ok'] = random.random() < .5
-            if k == 2: d['items'] = [{'id': random.randrange(30), 'name': random.choice(['a', 'b'])} for _ in range(random.randrange(4))]; d['nothing'] = None
+            if k == 0: d['status'] = random.choice(['shipped', 'Paid', 'error', 'WARN', 200, 3]); d['ref'] = random.choice([f'{random.randrange(3000):08d}', str(random.getrandbits(90)), f'{i:010d}', str(uuid.UUID(int=i * 7 ** 40 % 2 ** 128)).upper()])
+            if k == 1: d['tags'] = random.sample(['red', 'Blue', 'green', 'x y', 'Größe', 'a/b', 'q"t\n\\z', '😀 up', 'caf\u00e9', 'up\ndown', '\t7654321', '00012', 'E621E1F8-C36C-495A-93FC-0C247A3E6E5F'], random.randrange(4)); d['ok'] = random.random() < .5
+            if k == 2: d['ids'] = [random.randrange(random.choice([9, 10 ** 7])) for _ in range(random.randrange(4))]; d['items'] = [{'id': random.randrange(30), 'name': random.choice(['a', 'b'])} for _ in range(random.randrange(4))]; d['nothing'] = None
             if k == 3: d['service'] = random.choice(['web', 'Api', 'worker-1']); d['host'] = f'h{random.randrange(5)}'; d['trace_id'] = f'{random.getrandbits(128):032x}'; d['request'] = str(uuid.UUID(int=random.getrandbits(128), version=4))
             if k == 4: d['network'] = {'client': {'ip': random.choice([f'10.{random.randrange(4)}.{random.randrange(256)}.{random.randrange(256)}', f'2001:db8::{random.randrange(65536):x}'])}}; d['error'] = {'kind': 'E' + str(random.randrange(5)), 'message': random.choice(['disk full', 'Access denied for user 7'])}
-            yield json.dumps(d, ensure_ascii=random.random() < .5, separators=random.choice([(',', ':'), (', ', ': ')]))
+            if k == 4: d['amount'] = random.choice(['@1e6@', '@2.50E+3@', '@1000000@', '@-0.0@', '@12345678901234567890.123@'])
+            text = json.dumps(d, ensure_ascii=random.random() < .5, separators=random.choice([(',', ':'), (', ', ': ')])); yield re.sub('"@(.*?)@"', r'\1', text.replace('/', '\\/') if random.random() < .1 else text)
         elif k < 8: yield f'{iso} {random.choice(["INFO", "WARN", "ERROR", "DEBUG"])} [main] request {uuid.UUID(int=random.getrandbits(128), version=4)} from {random.choice(people)} took {random.randrange(4000) / random.choice([1, 10, 100])}ms n={i} 🩸'
         elif k == 8: yield f'{iso} error: can’t open /var/lib/x-{random.randrange(9)}.db (error {random.randrange(30)}) n={i}'
         elif k == 9: yield f'level={random.choice(["info", "warn", "error"])} msg="payment of {random.randrange(900)} EUR" order={random.randrange(10 ** 7)} took={random.randrange(99)}ms n={i}'
@@ -68,6 +70,7 @@ class Line:
                     if p == '@msg': f['message'] = v; continue
                     if p in ('@service', '@host', '@trace_id'): f[p[1:]] = v; continue
                     if p == '@level': status = {'info': 'info', 'warning': 'warn', 'error': 'error', 'debug': 'debug'}[v.lower()]
+                    if p == '@status' and isinstance(v, str) and v.lower() == status: continue # It says the same as the level. If not, it stays.
                     f[p] = v
             go(d, '@')
         else:
@@ -174,6 +177,10 @@ questions = [
     ('@http.url:/api/v1/*', G('@http.url', '/api/v1/.*')), ('@http.url:"/api/v1/things/77"', F('@http.url', '/api/v1/things/77')), ('@http.url:*/77', G('@http.url', '.*/77')), ('@http.url:/api/v?/things/7??', G('@http.url', '/api/v./things/7..')), ('-@http.status_code:*', Not(Has('@http.status_code'))),
     ('@duration:<0', N('@duration', lambda n: n < 0)), ('@duration:>4990', N('@duration', lambda n: n > 4990)), ('@duration:[10 TO 11.5]', N('@duration', lambda n: 10 <= n <= 11.5)), ('@duration:17', F('@duration', '17')), ('@duration:17.0', F('@duration', '17.0')), ('@usr.id:u-77', F('@usr.id', 'u-77')), ('@usr.id:U-77', F('@usr.id', 'U-77')), ('@usr.id:(u-77 OR u-78)', Or(F('@usr.id', 'u-77'), F('@usr.id', 'u-78'))),
     ('@tags:red', F('@tags', 'red')), ('@tags:blue', F('@tags', 'blue')), ('@tags:"x y"', F('@tags', 'x y')), ('@tags:(red green)', And(F('@tags', 'red'), F('@tags', 'green'))), ('@items.id:7', F('@items.id', '7')), ('@items.id:>27', N('@items.id', lambda n: n > 27)), ('@items.name:a', F('@items.name', 'a')), ('@ok:true', F('@ok', 'true')), ('@nothing:*', Has('@nothing')),
+    ('@tags:Größe', F('@tags', 'Größe')), ('@tags:größe', F('@tags', 'größe')), ('*:größe', Any('größe')), ('@tags:"a/b"', F('@tags', 'a/b')), ('@tags:*/b', G('@tags', '.*/b')), ('@tags:"😀 up"', F('@tags', '😀 up')), ('@tags:caf?', G('@tags', 'caf.')), ('*:café', Any('café')), ('@tags:00012', F('@tags', '00012')), ('@tags:12', F('@tags', '12')), ('*:e621e1f8', Any('e621e1f8')), ('*:E621E1F8', Any('e621e1f8')), ('*:z', Any('z')), ('*:down', Any('down')), ('*:ndown', Any('ndown')), ('@tags:"up\ndown"', F('@tags', 'up\ndown')), ('*:7654321', Any('7654321')), ('*:"up down"', Any('up', 'down')), ('*:"red green"', Any('red', 'green')), ('*:name', Any('name')), ('*:"a a"', Any('a', 'a')),
+    (f'@ids:{(one := next(x for l in lines for x in l.f.get("@ids", []) if x > 10 ** 6))}', F('@ids', str(one))), (f'*:{one}', Any(str(one))), ('@ids:>9999000', N('@ids', lambda n: n > 9999000)), ('@ids:3', F('@ids', '3')), ('*:3', Any('3')), ('*:"3 4"', Any('3', '4')),
+    ('@status:shipped', F('@status', 'shipped')), ('@status:warn', F('@status', 'warn')), ('@status:WARN', F('@status', 'WARN')), ('@status:200', F('@status', '200')), ('@status:error', F('@status', 'error')), ('-@status:*', Not(Has('@status'))), (f'@ref:{(ref := some("@ref"))}', F('@ref', ref)), ('@ref:00000007', F('@ref', '00000007')), ('@ref:7', F('@ref', '7')), ('@ref:0000000*', G('@ref', '0000000.*')), ('@ref:<100', N('@ref', lambda n: n < 100)), ('*:00000007', Any('00000007')),
+    ('@amount:1000000', F('@amount', '1000000')), ('@amount:1e6', F('@amount', '1e6')), ('@amount:2500', F('@amount', '2500')), ('@amount:>999999', N('@amount', lambda n: n > 999999)), ('@amount:0', F('@amount', '0')),
     ('CIDR(@network.client.ip,10.1.0.0/16)', inside('@network.client.ip', '10.1.0.0/16')), ('CIDR(@network.client.ip,10.0.0.0/22,2001:db8::/112)', inside('@network.client.ip', '10.0.0.0/22', '2001:db8::/112')), ('*:red', Any('red')), ('*:denied', Any('denied')), ('*:"things 77"', Any('things', '77')), ('*:nothing', Any('nothing')),
     ('*:"cat"', Any('cat')), ('filename:made.log', F('filename', 'made.log')), ('"payment of" -level', And(W('payment', 'of'), Not(W('level')))), ('@order:>9990000', N('@order', lambda n: n > 9990000)), (f'blk_ {block}', And(W('blk_'), W(block))), ('exception', W('exception')), ('terminating status:info', And(W('terminating'), F('status', 'info'))),
     ('"received exception"', W('received', 'exception')), ('50010', W('50010')), ('*addStoredBlock', R('.*addstoredblock')), ('snmpd', W('snmpd')), ('"got trap"', W('got', 'trap')), ('kernel -acpi', And(W('kernel'), Not(W('acpi')))), ('@commit.operation:create', F('@commit.operation', 'create')), ('@commit.collection:app.bsky.feed.post @commit.record.langs:en', And(F('@commit.collection', 'app.bsky.feed.post'), F('@commit.record.langs', 'en'))),
@@ -220,7 +227,8 @@ def start(*options):
 
 def read_all():
     """Every line with every field, as `bloodsaw find` writes them, next to what Python makes of the raw line."""
-    plain = lambda v: json.dumps(v, sort_keys=True, ensure_ascii=False) if not isinstance(v, str) else v
+    same = lambda v: {k: same(x) for k, x in v.items()} if isinstance(v, dict) else [same(x) for x in v] if isinstance(v, list) else int(v) if isinstance(v, float) and v.is_integer() else v # 1e3 is 1000.
+    plain = lambda v: json.dumps(same(v), sort_keys=True, ensure_ascii=False) if not isinstance(v, str) else v
     out = subprocess.run([bin, 'find', '', '--from', 'all', '--to', 'now+1d', '--lines', '10000000', '--json', '--data', work + '/' + way.split()[0]], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout.decode().splitlines()
     got = [(o['ts'][:23], sorted((k, plain(v)) for k, v in o['fields'])) for o in map(json.loads, out)]
     want = [(iso(lines[i].ts)[:23], sorted((k, plain(v)) for k, v in lines[i].f.items())) for i in reversed(order)]

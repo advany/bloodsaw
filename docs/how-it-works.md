@@ -26,7 +26,7 @@ A table in memory becomes a block when it has 65,000 lines, or 128 MB of request
 
 ## Where to start in the code
 
-The code is in [`src`](../src), about 10,000 lines with its tests.
+The code is in [`src`](../src), about 12,000 lines with its tests.
 
 - [`intake.blood`](../src/intake.blood) reads what senders send, and [`draft.blood`](../src/draft.blood) finds the fields, the time and the status in a line.
 - [`table.blood`](../src/table.blood) keeps the newest lines in memory, and [`store.blood`](../src/store.blood) the logs and the files.

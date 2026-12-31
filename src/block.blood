@@ -7,7 +7,8 @@
 /// which words are in the block (see `notes.blood`), and the directory which columns.
 namespace bloodsaw
 
-pub const MAGIC: [u8; 8] = b"BLDSAW01"
+/// The last two digits are the version of this format.
+pub const MAGIC: [u8; 8] = b"BLDSAW02"
 pub const HEAD: u64 = 128
 /// A pattern with fewer lines than this keeps its words line by line, and not in streams.
 const STREAM_ROWS: u32 = 16
@@ -90,6 +91,7 @@ const HAS_DICT: u8 = 1
 const HAS_CODES: u8 = 2
 const HAS_HOLES: u8 = 4
 const HAS_RANKS: u8 = 8
+const HAS_LOOSE: u8 = 16
 
 /// What was read of a block.
 pub struct Opened {
@@ -291,7 +293,7 @@ priv fn push_values(d: Dict, counts: Vec<u64>, mut f: Frames, mut record: Vec<u8
 /// Notes the words of a value, or those that stay the same in a pattern.
 priv fn note_words(entry: [u8], mut noted: Noted) {
     let at: u64 = 1
-    while next_word(entry, at) is .Some(w) {
+    while next_word_in(entry, at, entry[0] == TAG_JSON) is .Some(w) {
         noted.add(entry[w.from..w.to])
         at = w.to
     }
@@ -475,6 +477,22 @@ pub fn open_block_with(info: BlockInfo, mut tools: ReadTools) -> Table needs { S
     t
 }
 
+/// Whether every byte of a block is as it was written. This reads all of it.
+pub fn all_there(info: BlockInfo) -> bool needs { Source } {
+    let done: Option<bool> = try {
+        let t = open_block(info)?
+        let b = std.bytes.Bytes.new()
+        for f in t.opened.frames.clone() {
+            Source.read(info.at + f.at.to_u64(), f.len.to_u64(), mut b)?
+            if std.hash.crc32c(b) != f.crc { return false }
+        }
+        Source.read(info.at + info.notes_at, info.notes * BUCKET, mut b)?
+        for i in 0..info.notes { if !is_good(b.view_range(i * BUCKET, i * BUCKET + BUCKET)) { return false } }
+        true
+    }
+    done ?? false
+}
+
 /// Makes sure that the bytes of a place are unpacked. `bytes_at` has them, until another place is opened.
 pub fn Opened.open_at(mut o: Opened, p: Place) needs { Source } fails { Damaged } {
     if p.len == 0 { return }
@@ -596,43 +614,41 @@ pub fn Table.need_stream(mut t: Table, col: u64, code: u64, stream: u64) needs {
     t.cols[col].streams[stream] = read_stream(t.cols[col].heads.at(stream), b, t.cols[col].counts[code - 1].to_u64())
 }
 
-/// Marks the lines of a pattern that have a word in one of its holes, or with `whole` off a word that begins like this. It
-/// is only for blocks. The stream stays closed if its head says enough, and mostly it does.
-pub fn Table.find_in_stream(mut t: Table, col: u64, code: u64, stream: u64, word: [u8], whole: bool, loose: bool, mut memo: Vec<Asked>, mut hits: Bits) -> bool needs { Source } fails { Damaged } {
+/// The lines of a pattern that have a word in one of its holes, or with `whole` off a word that begins like this. It is only
+/// for blocks. The stream stays closed if its head says enough, and mostly it does.
+pub fn Table.find_in_stream(mut t: Table, col: u64, code: u64, stream: u64, word: [u8], whole: bool, loose: bool, mut memo: Vec<Asked>) -> Option<Bits> needs { Source } fails { Damaged } {
+    if is_elsewhere(t.cols[col].heads.at(stream), word, whole, loose, t.opened.pools) { return .None }
+    for p in pools_of(t.cols[col].heads.at(stream)) { t.need_pool(p)? }
     let lines = t.cols[col].counts[code - 1].to_u64()
-    if needs_pools(t.cols[col].heads.at(stream)) { t.need_pools()? }
     let seen = glance(t.cols[col].heads.at(stream), word, whole, loose, t.opened.pools, mut memo)
-    if seen is .No { return false }
-    if seen is .All {
-        hits.fill(lines)
-        return true
-    }
+    if seen is .No { return .None }
+    if seen is .All { return .Some(Bits.all(lines)) }
     t.opened.open_at(t.cols[col].places[stream])?
-    find_in(t.cols[col].heads.at(stream), t.opened.bytes_at(t.cols[col].places[stream]), lines, word, whole, loose, seen, t.opened.pools, mut hits)
+    let hits = Bits.new(lines)
+    if find_in(t.cols[col].heads.at(stream), t.opened.bytes_at(t.cols[col].places[stream]), lines, word, whole, loose, seen, t.opened.pools, mut hits) { .Some(move hits) } else { .None }
 }
 
 /// The same for a word that passes a test.
-pub fn Table.test_in_stream(mut t: Table, col: u64, code: u64, stream: u64, mut hits: Bits, good: [u8] -> bool from { good }) -> bool needs { Source } fails { Damaged } {
+pub fn Table.test_in_stream(mut t: Table, col: u64, code: u64, stream: u64, good: [u8] -> bool from { good }) -> Option<Bits> needs { Source } fails { Damaged } {
     let lines = t.cols[col].counts[code - 1].to_u64()
-    if needs_pools(t.cols[col].heads.at(stream)) { t.need_pools()? }
-    match test_head(t.cols[col].heads.at(stream), good) {
-        .No => return false
-        .All => {
-            hits.fill(lines)
-            return true
-        }
-        _ => {}
-    }
+    let seen = test_head(t.cols[col].heads.at(stream), good)
+    if seen is .No { return .None }
+    if seen is .All { return .Some(Bits.all(lines)) }
+    for p in pools_of(t.cols[col].heads.at(stream)) { t.need_pool(p)? }
     t.opened.open_at(t.cols[col].places[stream])?
-    test_in(t.cols[col].heads.at(stream), t.opened.bytes_at(t.cols[col].places[stream]), lines, t.opened.pools, mut hits, good)
+    let hits = Bits.new(lines)
+    if test_in(t.cols[col].heads.at(stream), t.opened.bytes_at(t.cols[col].places[stream]), lines, t.opened.pools, mut hits, good) { .Some(move hits) } else { .None }
 }
+
+/// Makes sure that the words of lines are here whose pattern has no streams.
+pub fn Table.need_loose(mut t: Table, col: u64) needs { Source } fails { Damaged } { if t.cols[col].split && t.lacks(col, HAS_LOOSE) { t.cols[col].vars = t.opened.fetch(t.cols[col].file.loose)? } }
 
 /// Makes sure that it is known which word of a stream belongs to which line, and where the words of other lines are.
 pub fn Table.need_ranks(mut t: Table, col: u64) needs { Source } fails { Damaged } {
     t.need_codes(col)?
     t.need_holes(col)?
     if !t.cols[col].split || !t.lacks(col, HAS_RANKS) { return }
-    t.cols[col].vars = t.opened.fetch(t.cols[col].file.loose)?
+    t.need_loose(col)?
     rank_rows(mut t.cols[col])
 }
 
@@ -663,18 +679,21 @@ priv fn rank_rows(mut c: Column) {
 pub fn Table.need_pools(mut t: Table) needs { Source } fails { Damaged } {
     if t.opened.has_pools { return }
     t.opened.has_pools = true
-    for i in 0..t.opened.pools.len() {
-        let (place, n) = t.opened.pool_places[i]
-        let b = t.opened.fetch(place)?
-        if t.opened.pools[i].style == STYLE_TEXT {
-            let at: u64 = 0
-            let words = read_words(b, mut at, n)
-            t.opened.pools[i].words = Dict { bytes: words.bytes, ends: words.ends }
-        } else {
-            let width = t.opened.pools[i].width()
-            t.opened.pools[i].words = Dict { bytes: b, ends: [((k + 1) * width).to_u32() for k in 0..n] }
-            t.opened.pools[i].measure()
-        }
+    for i in 0..t.opened.pools.len() { t.need_pool(i)? }
+}
+
+priv fn Table.need_pool(mut t: Table, i: u64) needs { Source } fails { Damaged } {
+    if t.opened.pools[i].words.len() > 0 { return }
+    let (place, n) = t.opened.pool_places[i]
+    let b = t.opened.fetch(place)?
+    if t.opened.pools[i].style == STYLE_TEXT {
+        let at: u64 = 0
+        let words = read_words(b, mut at, n)
+        t.opened.pools[i].words = Dict { bytes: words.bytes, ends: words.ends }
+    } else {
+        let width = t.opened.pools[i].width()
+        t.opened.pools[i].words = Dict { bytes: b, ends: [((k + 1) * width).to_u32() for k in 0..n] }
+        t.opened.pools[i].measure()
     }
 }
 

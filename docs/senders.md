@@ -19,6 +19,16 @@ The last one makes the Agent send its own tags with every line. Datadog knows th
 
 Metrics and traces still go to Datadog. Bloodsaw only takes logs.
 
+## With HTTPS in front
+
+Behind a proxy with HTTPS, such as `https://logs.example.com`, a few senders need the port as well, because they have another one in mind:
+
+| | |
+| --- | --- |
+| Datadog Agent | `logs_dd_url: logs.example.com:443` |
+| Filebeat, Logstash | `hosts: ["https://logs.example.com:443/elastic"]` |
+| Fluent Bit | `Port 443` and `tls On` |
+
 ## OpenTelemetry
 
 ```yaml
@@ -70,6 +80,8 @@ Start Bloodsaw with `--syslog 514`. It takes RFC 5424 and RFC 3164, over UDP and
 *.* @@logs:514
 ```
 
+RFC 3164 has no time zone. A line that comes in on time shows in which zone its sender is, so Bloodsaw works that out by itself. A line that comes in late gets the zone of Bloodsaw's own machine, or of the variable `TZ`.
+
 There is no key in syslog, and no TLS here. Keep this port inside your own network. Lines over UDP can get lost on the way, and nobody notices.
 
 ## Files and anything else
@@ -80,13 +92,13 @@ bloodsaw import old.log --service web --host web-1                    # a whole 
 curl --data-binary @app.log "http://logs:7700/lines?service=web"      # a request with lines
 ```
 
-A line can be text or JSON. In the address of `/lines` you can give `service`, `hostname`, `ddsource`, `ddtags` and `time_field`.
+A line can be text or JSON. In the address of `/lines` you can give `service`, `hostname`, `ddsource`, `ddtags`, `time_field` and `zone`.
 
 ## What becomes of a line
 
 - **JSON** becomes fields: `{"http":{"status_code":500}}` is `@http.status_code:500`. This also happens when the JSON is inside the message, as most programs in containers write it.
 - **Access logs** of nginx and Apache and **logfmt** (`level=info msg="paid"`) become fields too. Other text stays as it is. There are no rules of your own to cut lines into fields.
-- **The time** is the one in the line, if there is one, or else the one that the sender gives. Lines in a file without a time, such as those of a stack trace, get the time of the line before.
-- **The status** is the level in the line: `ERROR`, `[warn]`, `"level":50`. `emergency`, `alert`, `critical`, `error`, `warn`, `notice`, `info`, `debug` and `ok`, as in Datadog. A line that says nothing is `info`.
+- **The time** is the one in the line, if there is one, or else the one that the sender gives. Lines in a file without a time, such as those of a stack trace, get the time of the line before. A time without a zone is UTC. In a file with `--follow` it is the zone of the machine, and `--zone +01:00` says it yourself.
+- **The status** is the level in the line: `ERROR`, `[warn]`, `"level":50`. `emergency`, `alert`, `critical`, `error`, `warn`, `notice`, `info`, `debug` and `ok`, as in Datadog. A line that says nothing is `info`. A field `status` that says something else, such as `"status":"shipped"`, stays as `@status`.
 
 A request can have 60,000 lines and 64 MB, or 200 MB after unpacking gzip, zstd, snappy or deflate. One that Bloodsaw can't read is refused as a whole, with the reason. It never takes half of one.

@@ -30,10 +30,15 @@ pub fn Dict.entry(d: Dict, code: u64) -> [u8] from { d } {
 priv fn hash_entry(entry: [u8]) -> u32 { (std.hash.wyhash(entry, 0x10c) >> 32).to_u32() }
 
 /// The code of a value, which is stored first if it is new. The entry starts with its tag.
+pub fn Dict.intern(mut d: Dict, entry: [u8]) -> u32 { d.intern_as(entry, hash_entry(entry)) }
+
+/// The hash of a value that was stored with `intern`.
+pub fn Dict.hash_of(d: Dict, code: u64) -> u32 { d.hashes[code - 1] }
+
+/// The same as `intern`, if the hash is known.
 @overflow(wrap)
-pub fn Dict.intern(mut d: Dict, entry: [u8]) -> u32 {
+pub fn Dict.intern_as(mut d: Dict, entry: [u8], h: u32) -> u32 {
     if d.ends.len() * 2 >= d.slots.len() { d.grow() }
-    let h = hash_entry(entry)
     let mask = d.slots.len() - 1
     let at = h.to_u64() & mask
     while d.slots[at] != 0 {

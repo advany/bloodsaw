@@ -5,9 +5,9 @@ pub const SECOND: i64 = 1_000_000_000
 /// Nanoseconds since 1970 fit until 2262. A date after this one is a mistake, or a way to write "never".
 const LAST_YEAR: i64 = 2200
 
-/// A time, and where the text goes on after it.
+/// A time, and where the text goes on after it. `zoned` says that it names its time zone.
 @derive(Copy)
-pub struct Found { pub ts: i64, pub end: u64 }
+pub struct Found { pub ts: i64, pub end: u64, pub zoned: bool = false }
 
 /// Days from 1970 to a date.
 @overflow(wrap)
@@ -101,7 +101,7 @@ pub fn time_at(s: [u8], from: u64, now: i64) -> Option<Found> {
         if from + 10 >= s.len() || s[from + 10] != 'T' && s[from + 10] != ' ' && s[from + 10] != 't' { return .Some(Found { ts: start, end: from + 10 }) }
         let .Some(clock) = clock_at(s, from + 11) else { return .Some(Found { ts: start, end: from + 10 }) }
         let zone = zone_at(s, clock.end)
-        return .Some(Found { ts: start + clock.ts - zone.ts, end: zone.end })
+        return .Some(Found { ts: start + clock.ts - zone.ts, end: zone.end, zoned: zone.end > clock.end })
     }
     // 081109 203615, as Hadoop writes it
     if c >= '0' && c <= '9' && from + 13 <= s.len() && s[from + 6] == ' ' {
@@ -128,7 +128,7 @@ pub fn time_at(s: [u8], from: u64, now: i64) -> Option<Found> {
         if day < 1 || day > 31 || y < 1970 || y > LAST_YEAR { return .None }
         let .Some(clock) = clock_at(s, from + 12) else { return .None }
         let zone = zone_at(s, clock.end)
-        return .Some(Found { ts: days_from(y, month, day) * 86_400 * SECOND + clock.ts - zone.ts, end: zone.end })
+        return .Some(Found { ts: days_from(y, month, day) * 86_400 * SECOND + clock.ts - zone.ts, end: zone.end, zoned: zone.end > clock.end })
     }
     // Oct 11 22:14:15 and Oct  1 22:14:15, as syslog writes it, with or without the name of the day in front
     let at = if from + 4 < s.len() && s[from + 3] == ' ' && month_at(s, from) == 0 && month_at(s, from + 4) > 0 { from + 4 } else { from }
@@ -144,8 +144,9 @@ pub fn time_at(s: [u8], from: u64, now: i64) -> Option<Found> {
         }
         let this = std.time.civil_from_days(std.num.clamp(day_of(now), 0, 100_000)).year.to_i64()
         let ts = days_from(this, month, day) * 86_400 * SECOND + clock.ts
-        // In January, a line from December is from last year.
-        if ts > now + 30 * DAY_NS { ts = days_from(this - 1, month, day) * 86_400 * SECOND + clock.ts }
+        // In January, a line from December is from last year. And where the sun rises earlier, next year begins earlier.
+        let next = days_from(this + 1, month, day) * 86_400 * SECOND + clock.ts
+        if ts > now + 30 * DAY_NS { ts = days_from(this - 1, month, day) * 86_400 * SECOND + clock.ts } else if next < now + 2 * DAY_NS { ts = next }
         return .Some(Found { ts, end: clock.end })
     }
     .None
@@ -192,11 +193,14 @@ pub fn time_of_digits(s: [u8]) -> Option<i64> {
 }
 
 /// A field that holds a time and nothing else.
+pub fn parse_time(s: [u8], now: i64) -> Option<i64> { parse_time_in(s, now, 0) }
+
+/// The same. If the time doesn't name its zone, it is this many nanoseconds east of UTC.
 @overflow(wrap)
-pub fn parse_time(s: [u8], now: i64) -> Option<i64> {
+pub fn parse_time_in(s: [u8], now: i64, zone: i64) -> Option<i64> {
     let t = std.bytes.trim_ascii(s)
     if t.len() == 0 { return .None }
-    if time_at(t, 0, now) is .Some(f) && f.end == t.len() { return .Some(f.ts) }
+    if time_at(t, 0, now) is .Some(f) && f.end == t.len() { return .Some(if f.zoned { f.ts } else { f.ts - zone }) }
     if t[0] >= '0' && t[0] <= '9' { return time_of_digits(t) }
     // Thu, 31 Dec 2026 10:11:12 GMT
     if t.len() >= 25 && t[3] == ',' && month_at(t, 8) > 0 {
@@ -205,6 +209,29 @@ pub fn parse_time(s: [u8], now: i64) -> Option<i64> {
         if clock_at(t, 17) is .Some(clock) && day > 0 && y >= 1970 && y <= LAST_YEAR { return .Some(days_from(y, month_at(t, 8), day) * 86_400 * SECOND + clock.ts - zone_at(t, clock.end).ts) }
     }
     .None
+}
+
+/// How many hours the clock of a sender is ahead of ours, if it is in another time zone. `ahead` is how far a message without
+/// a zone lies in the future, if it were from this zone. When that is almost exactly some hours, or some hours and a half, the
+/// message is on time in another zone. Otherwise it is only late, unless it would come from the future.
+@overflow(wrap)
+pub fn zone_apart(ahead: i64) -> Option<i64> {
+    let far = if ahead < 0 { 0 - ahead } else { ahead }
+    // Between two places on earth there are at most 26 hours.
+    if far < 300 * SECOND || far > 26 * 3600 * SECOND + 300 * SECOND { return .None }
+    let half = to_nearest(far, 1800 * SECOND)
+    if far - half <= 120 * SECOND && half - far <= 120 * SECOND { return .Some(if ahead < 0 { 0 - half } else { half }) }
+    if ahead < 0 { .None } else { .Some(to_nearest(far, 900 * SECOND)) }
+}
+
+@overflow(wrap)
+priv fn to_nearest(x: i64, step: i64) -> i64 { (x + step / 2) / step * step }
+
+/// `+01:00`, `-0730`, `+01` or `Z` as nanoseconds east of UTC.
+pub fn parse_zone(s: str) -> Option<i64> {
+    let t = s.trim()
+    let z = zone_at(t, 0)
+    if t.len() == 0 || z.end != t.len() { .None } else { .Some(z.ts) }
 }
 
 /// A time for people and for programs: 2026-12-31T10:11:12.345Z, with as many digits as it needs, but at least three.
@@ -278,7 +305,18 @@ test "times at the start of a line" {
     assert begins("Fri Oct 11 22:14:15 2024 x") == ("2024-10-11T22:14:15.000Z", 24)
     assert begins("2026-12-31 10:11:12.5 INFO") == ("2026-12-31T10:11:12.500Z", 21)
     assert begins("nothing at all here").1 == 0 && begins("1234567 abcdefg").1 == 0
-    // Early in January, December was last year.
+    // Early in January, December was last year. And at the end of December, it can be next year somewhere.
     let .Some(f) = time_at("Dec 31 23:59:59 host", 0, NOW + 5 * DAY_NS) else { return }
     assert show_time(f.ts) == "2026-12-31T23:59:59.000Z"
+    let .Some(g) = time_at("Jan  1 00:11:12 host", 0, NOW) else { return }
+    assert show_time(g.ts) == "2027-01-01T00:11:12.000Z"
+}
+
+test "times without a zone" {
+    let hour = 3600 * SECOND
+    assert parse_time_in("2026-12-31 11:11:12", NOW, hour) == .Some(NOW) && parse_time_in("2026-12-31T11:11:12+01:00", NOW, 5 * hour) == .Some(NOW)
+    assert parse_time_in("2026-12-31T10:11:12Z", NOW, 5 * hour) == .Some(NOW) && parse_time_in("1798711872", NOW, 5 * hour) == .Some(NOW)
+    // On time, a little ahead, late, in other zones, and too far away. The number is what has to go off, in seconds.
+    for (ahead, off) in [(0i64, 0i64), (200, 0), (-200, 0), (-4000, 0), (-100_000, 0), (3600, 3600), (3590, 3600), (3700, 3600), (-3590, -3600), (-18_000, -18_000), (16_198, 16_200), (20_700, 20_700), (93_600, 93_600), (200_000, 0), (4000, 3600), (600, 900)] { assert (zone_apart(ahead * SECOND) ?? 0) == off * SECOND }
+    assert parse_zone("+01:00") == .Some(hour) && parse_zone("-0730") == .Some(0 - 7 * hour - hour / 2) && parse_zone("Z") == .Some(0) && parse_zone("+2") is .None && parse_zone("CET") is .None && parse_zone("") is .None
 }

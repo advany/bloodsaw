@@ -93,6 +93,8 @@ pub fn Expr.may_be(e: Expr, has: u64 -> bool from { has } fails E) -> bool fails
         }
         .Field { must, .. } => {
             let .Is(s) = must else { return true }
+            // 1e6 is also a million, and the notes only know that one.
+            if s.len() > 2 && is_any_number(s) && !is_number(s) { return true }
             let scratch: Vec<u8> = []
             let at: u64 = 0
             while next_word(s, at) is .Some(w) {
@@ -189,6 +191,30 @@ pub fn has_words(s: [u8], seq: Vec<Piece>) -> bool {
     }
     for i in 0..words.len() { if follows(s, words, i, seq, 0) { return true } }
     false
+}
+
+/// The same for a value of a field. In JSON, the words have to be in one and the same text, and names don't count.
+priv fn value_has_words(tag: u8, text: [u8], seq: Vec<Piece>) -> bool {
+    if tag != TAG_JSON { return has_words(text, seq) }
+    let r: Option<bool> = try any_has_words(std.json.Cursor.new(text), seq)
+    r ?? false
+}
+
+priv fn any_has_words(c: std.json.Cursor, seq: Vec<Piece>) -> bool fails { std.json.Bad } {
+    let v = c
+    match v.kind()? {
+        .Array => {
+            while v.next_elem()? is .Some(e) { if any_has_words(e, seq)? { return true } }
+            false
+        }
+        .Object => {
+            while v.next_field()? is .Some(f) { if any_has_words(f.value, seq)? { return true } }
+            false
+        }
+        .Str => has_words(v.as_str()?, seq)
+        .Null => false
+        _ => has_words(std.bytes.trim_ascii(v.raw()?), seq)
+    }
 }
 
 /// Whether the pieces from `k` on follow each other from word `i` on.
@@ -443,7 +469,7 @@ priv fn Table.select_in(mut t: Table, col: u64, loose: bool, must: Test) -> Rows
         return t.by_value(col, good)?
     }
     if must is .Is(s) && t.n > 0 {
-        let known = t.whole_known(col, loose, s)?
+        let known = t.whole_known(col, loose, s, must)?
         return t.by_pattern(col, known, { tag, text => must.passes(loose, tag, text) })?
     }
     if must is .Between { .. } && t.n > 0 { return t.select_numbers(col, must)? }
@@ -493,25 +519,32 @@ priv fn Table.by_pattern(mut t: Table, col: u64, known: Vec<Known>, good: (u8, [
 
 /// The lines whose whole value is this one. The value is split as those in the column were, and then its pattern has to be
 /// there, and its words in the holes.
-priv fn Table.whole_known(mut t: Table, col: u64, loose: bool, s: str) -> Vec<Known> needs { Source } fails { Damaged } {
+priv fn Table.whole_known(mut t: Table, col: u64, loose: bool, s: str, must: Test) -> Vec<Known> needs { Source } fails { Damaged } {
     t.need_holes(col)?
     let pattern: Vec<u8> = []
     let vars: Vec<u8> = []
     let _ = split(s, mut pattern, mut vars)
+    // A UUID in capitals isn't one hole but five words, so a value that can have capitals can look in two ways.
+    let other: Vec<u8> = []
+    let other_vars: Vec<u8> = []
+    let two = loose && std.bytes.find_byte(pattern, 0, pattern.len(), HOLE_UUID) < pattern.len()
+    if two { let _ = split(std.text.ascii_upper_str(s), mut other, mut other_vars) }
     let known: Vec<Known> = []
     let memo: Vec<Asked> = []
     for code in 1..=t.cols[col].dict.len() {
         let entry = t.cols[col].dict.entry(code)
         let holes = count_holes(entry)
         // Numbers can be written in more than one way, and lists have more than one value.
-        if holes > 0 && (entry[0] == TAG_NUM || entry[0] == TAG_JSON) {
-            known.push(.Look)
+        if entry[0] == TAG_NUM || entry[0] == TAG_JSON {
+            known.push(if holes > 0 { .Look } else if must.passes(loose, entry[0], entry[1..]) { .Yes } else { .No })
             continue
         }
-        if !(if loose { word_is(entry[1..], pattern) || same_letters(entry[1..], pattern) } else { std.bytes.eq(entry[1..], pattern) }) {
+        let first_way = if loose { word_is(entry[1..], pattern) || same_letters(entry[1..], pattern) } else { std.bytes.eq(entry[1..], pattern) }
+        if !first_way && !(two && same_letters(entry[1..], other)) {
             known.push(.No)
             continue
         }
+        let words: [u8] = if first_way { vars.view_of() } else { other_vars.view_of() }
         if holes == 0 {
             known.push(.Yes)
             continue
@@ -526,11 +559,10 @@ priv fn Table.whole_known(mut t: Table, col: u64, loose: bool, s: str) -> Vec<Kn
         let at: u64 = 0
         let any = true
         for h in 0..holes {
-            let len = read_len(vars, mut at)
-            let word = vars.view_range(at, at + len)
+            let len = read_len(words, mut at)
+            let word = words[at..at + len]
             at += len
-            let hits = Bits.new(lines)
-            if !t.find_in_stream(col, code, first + h, word, true, loose, mut memo, mut hits)? {
+            let .Some(hits) = move t.find_in_stream(col, code, first + h, word, true, loose, mut memo)? else {
                 any = false
                 break
             }
@@ -662,7 +694,7 @@ pub fn Table.quick_count(mut t: Table, e: Expr) -> Option<u64> needs { Source } 
             t.need_dict(col)?
             if t.cols[col].split {
                 let .Is(s) = must else { return .None }
-                let known = t.whole_known(col, loose, s)?
+                let known = t.whole_known(col, loose, s, must)?
                 return t.count_known(col, known)
             }
             let sum: u64 = 0
@@ -730,6 +762,7 @@ const UUID_PARTS: [(u64, u64); 5] = [(0, 8), (9, 13), (14, 18), (19, 23), (24, 3
 priv fn spots_of(entry: [u8]) -> Vec<Spot> {
     let out: Vec<Spot> = []
     let hole: u64 = 0
+    let json = entry[0] == TAG_JSON
     let at: u64 = 1
     let i: u64 = 1
     while i <= entry.len() {
@@ -739,7 +772,7 @@ priv fn spots_of(entry: [u8]) -> Vec<Spot> {
         }
         // Everything up to this hole stays the same.
         let text = entry[..i]
-        while next_word(text, at) is .Some(w) {
+        while next_word_in(text, at, json) is .Some(w) {
             out.push(Spot { from: w.from, to: w.to })
             at = w.to
         }
@@ -773,20 +806,26 @@ priv fn has_digit(s: [u8]) -> bool {
 /// The lines that have these words in one column.
 priv fn Table.words_in(mut t: Table, col: u64, seq: Vec<Piece>) -> Rows needs { Source } fails { Damaged } {
     let known = t.words_known(col, seq)?
-    if t.n == 0 && t.cols[col].split && seq.len() == 1 && seq[0] is .Word(w) && has_digit(w) { return t.scan_vars(col, known, w) }
-    t.by_pattern(col, known, { _, text => has_words(text, seq) })?
+    if t.n == 0 && t.cols[col].split && seq.len() == 1 && seq[0] is .Word(w) && has_digit(w) && !t.has_json(col) { return t.scan_vars(col, known, w) }
+    t.by_pattern(col, known, { tag, text => value_has_words(tag, text, seq) })?
+}
+
+priv fn Table.has_json(t: Table, col: u64) -> bool {
+    for code in 1..=t.cols[col].dict.len() { if t.cols[col].dict.entry(code)[0] == TAG_JSON { return true } }
+    false
 }
 
 /// Which patterns or values of a column have these words.
 priv fn Table.words_known(mut t: Table, col: u64, seq: Vec<Piece>) -> Vec<Known> needs { Source } fails { Damaged } {
     t.need_dict(col)?
     let n = t.cols[col].dict.len()
-    if !t.cols[col].split { return [if t.cols[col].counts[code - 1] > 0 && has_words(t.cols[col].dict.entry(code)[1..], seq) { .Yes } else { .No } for code in 1..=n] }
+    if !t.cols[col].split { return [if t.cols[col].counts[code - 1] > 0 && value_has_words(t.cols[col].dict.entry(code)[0], t.cols[col].dict.entry(code)[1..], seq) { .Yes } else { .No } for code in 1..=n] }
     // One word that never changes is in the pattern or nowhere, except in a UUID.
     let single = seq.len() == 1 && seq[0] is .Word(w) && !has_digit(w)
     let gaps = seq.any({ p => p is .Gap })
     let known: Vec<Known> = []
     let memo: Vec<Asked> = []
+    let loose: Vec<Option<bool>> = [.None for _ in seq]
     if t.n > 0 { t.need_holes(col)? }
     for code in 1..=n {
         if t.cols[col].counts[code - 1] == 0 {
@@ -794,7 +833,13 @@ priv fn Table.words_known(mut t: Table, col: u64, seq: Vec<Piece>) -> Vec<Known>
             continue
         }
         let entry = t.cols[col].dict.entry(code)
-        if single && std.bytes.find_byte(entry, 0, entry.len(), HOLE_UUID) == entry.len() {
+        // In JSON, the pattern can say that the words aren't there. That they are has to be seen in the whole value.
+        let json = entry[0] == TAG_JSON
+        if json && count_holes(entry) == 0 {
+            known.push(if value_has_words(TAG_JSON, entry[1..], seq) { .Yes } else { .No })
+            continue
+        }
+        if single && !json && std.bytes.find_byte(entry, 0, entry.len(), HOLE_UUID) == entry.len() {
             known.push(if has_words(entry[1..], seq) { .Yes } else { .No })
             continue
         }
@@ -821,12 +866,38 @@ priv fn Table.words_known(mut t: Table, col: u64, seq: Vec<Piece>) -> Vec<Known>
             }
             if fine { ways.push(needs) }
         }
-        if sure { known.push(.Yes) } else if ways.len() == 0 { known.push(.No) } else if t.n == 0 || t.cols[col].first[code - 1] == 0 { known.push(.Look) } else {
+        if sure { known.push(if json { .Look } else { .Yes }) } else if ways.len() == 0 { known.push(.No) } else if t.n == 0 { known.push(.Look) } else if t.cols[col].first[code - 1] == 0 {
+            // Few lines have this pattern. If none of the words in such lines is the right one, they can stay closed.
+            let may = false
+            for way in ways {
+                let all = true
+                for (_, k) in way {
+                    if loose[k] is .None { loose[k] = .Some(t.is_loose(col, seq[k])?) }
+                    if loose[k] == .Some(false) { all = false }
+                }
+                if all { may = true }
+            }
+            known.push(if may { .Look } else { .No })
+        } else {
             let found = t.try_ways(col, code, spots, ways, seq, mut memo)?
-            known.push(move found)
+            known.push(if json && !(found is .No) { .Look } else { move found })
         }
     }
     known
+}
+
+/// Whether a word is among those of the lines that have no streams.
+priv fn Table.is_loose(mut t: Table, col: u64, p: Piece) -> bool needs { Source } fails { Damaged } {
+    t.need_loose(col)?
+    let vars = t.cols[col].vars.view_of()
+    let at: u64 = 0
+    while at < vars.len() {
+        let len = read_len(vars, mut at)
+        let word = vars[at..at + len]
+        if p.fits(word) || uuid_at(word, 0) && has_words(word, [p.clone()]) { return true }
+        at += len
+    }
+    false
 }
 
 /// In a table in memory, a word with a digit is looked for in the words of each line.
@@ -858,35 +929,44 @@ priv fn Table.scan_vars(t: Table, col: u64, known: Vec<Known>, word: str) -> Row
 
 /// Looks in the holes of one pattern. Each way says which words have to be in which holes, and one way is enough.
 priv fn Table.try_ways(mut t: Table, col: u64, code: u64, spots: Vec<Spot>, ways: Vec<Vec<(u64, u64)>>, seq: Vec<Piece>, mut memo: Vec<Asked>) -> Known needs { Source } fails { Damaged } {
-    let lines = t.cols[col].counts[code - 1].to_u64()
     let first = t.cols[col].first[code - 1].to_u64() - 1
-    let found = Bits.new(lines)
-    let any = false
+    let found: Option<Bits> = .None
     for way in ways {
-        let marks = Bits.all(lines)
-        let good = true
+        let marks: Option<Bits> = .None
         for (i, k) in way {
             let s = spots[i]
-            let hits = Bits.new(lines)
-            let there = if s.part > 0 {
+            let hits = if s.part > 0 {
                 let (a, b) = UUID_PARTS[s.part - 1]
-                t.test_in_stream(col, code, first + s.hole, mut hits, { x => x.len() == 36 && seq[k].fits(x[a..b]) })?
-            } else if seq[k] is .Word(w) { t.find_in_stream(col, code, first + s.hole, w, true, true, mut memo, mut hits)? } else {
+                t.test_in_stream(col, code, first + s.hole, { x => x.len() == 36 && seq[k].fits(x[a..b]) })?
+            } else if seq[k] is .Word(w) { t.find_in_stream(col, code, first + s.hole, w, true, true, mut memo)? } else {
                 let start = seq[k].start()
-                if start.len() > 0 { t.find_in_stream(col, code, first + s.hole, start, false, true, mut memo, mut hits)? } else { t.test_in_stream(col, code, first + s.hole, mut hits, { x => seq[k].fits(x) })? }
+                if start.len() > 0 { t.find_in_stream(col, code, first + s.hole, start, false, true, mut memo)? } else { t.test_in_stream(col, code, first + s.hole, { x => seq[k].fits(x) })? }
             }
-            if !there {
-                good = false
-                break
+            // With several words, all have to be in the same line.
+            marks = match move hits {
+                .None => .None
+                .Some(h) => match move marks {
+                    .None => .Some(move h)
+                    .Some(m) => {
+                        m.and(h)
+                        .Some(move m)
+                    }
+                }
             }
-            marks.and(hits)
+            if marks is .None { break }
         }
-        if good {
-            found.or(marks)
-            any = true
+        match move marks {
+            .None => {}
+            .Some(m) => found = match move found {
+                .None => .Some(move m)
+                .Some(f) => {
+                    f.or(m)
+                    .Some(move f)
+                }
+            }
         }
     }
-    if any { .Some(move found) } else { .No }
+    match move found { .Some(f) => .Some(move f), .None => .No }
 }
 
 /// Takes the lines away that are not between two times. The lines of a block from a file are in order.
@@ -936,7 +1016,8 @@ priv fn is_true(t: Table, row: u64, e: Expr) -> bool {
             for c in t.cols {
                 if place != .Everywhere && !is_main(c.key) || place == .Message && c.key != "message" { continue }
                 out.clear()
-                if c.write(row, mut out) != 0 && has_words(out, seq) { return true }
+                let tag = c.write(row, mut out)
+                if tag != 0 && value_has_words(tag, out, seq) { return true }
             }
             false
         }
@@ -994,16 +1075,19 @@ priv fn varied_table(n: u64) -> Table {
         t.put(k, TAG_STR, "${10 + h % 4}.0.${h % 3}.${h % 250}")
         let m = t.column(k, "trace_id")
         t.put(m, TAG_STR, id[..32])
+        let p = t.column(m, "@list")
+        if i % 8 == 0 { t.put(p, TAG_JSON, "[${h % 10_000_000}, ${i % 90}, \"up\\ndown\\t${i % 77}x\"]") }
     }
     t
 }
 
-const QUESTIONS: [str; 62] = [
+const QUESTIONS: [str; 70] = [
     "", "timeout", "TIMEOUT", "refused", "connection refused", "\"connection refused\"", "\"refused connection\"", "user", "200", "404", "\"status 200\"", "\"status 404\"", "1.1", "\"HTTP 1.1 200\"", "product",
     "needle77x", "needle*", "*edle*", "user1*", "user*", "10.0.1.7", "10.0.*", "added", "größe", "gr*e", "blk_", "waiting**time", "waiting**numbers", "\"no numbers\"", "ms", "*ms", "2s", "hay -odd", "nothere", "nothere99",
     "service:web", "service:api-1", "service:Api*", "-service:web", "status:error", "status:err -404", "status:(error OR warn)", "@http.status_code:200", "@http.status_code:>=500", "@http.status_code:[300 TO 400]", "@http.status_code:<300 timeout",
     "-@http.status_code:*", "@duration:<0", "@duration:[100 TO 2000]", "@duration:>99999", "@duration:-7.5", "@usr.id:u-17-x", "@usr.id:u-1?-*", "@usr.id:U*", "@langs:en", "@langs:*", "@items.id:7", "@items.tags:t2", "@items.id:[40 TO 45]",
     "CIDR(@network.client.ip,11.0.0.0/8,12.0.1.0/24)", "*:web", "service:web OR (status:error user*)",
+    "@list:16", "@list:>9000000", "*:down", "*:ndown", "*:16x", "*:\"up down\"", "*:\"16 up\"", "*:id",
 ]
 
 test "a table in memory, a block and plain code all find the same lines" {

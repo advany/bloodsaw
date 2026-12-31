@@ -95,6 +95,8 @@ priv struct Shard {
     gen: u64 = 1
     logged: u64 = 0
     dirty: bool = false
+    /// Whether the name of the log is on the disk for good.
+    named: bool = false
     /// Seconds since something came, and since the table was new.
     quiet: u64 = 0
     age: u64 = 0
@@ -172,6 +174,12 @@ priv fn log_record(body: [u8], d: Delivery) -> Vec<u8> {
     out
 }
 
+/// Puts the name of a new file on the disk for good, and that of its folder, which can be new too.
+priv fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? "."
+    for d in [dir.clone(), std.path.parent(dir) ?? "."] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))? }
+}
+
 /// Adds bytes to the end of a file, and returns where they begin. If that fails, the file is as it was: a piece of a write
 /// would hide what comes after it.
 priv fn append(path: str, bytes: [u8], sync: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -187,8 +195,7 @@ priv fn append(path: str, bytes: [u8], sync: bool) -> u64 needs { std.sys.Fs } f
             std.sys.Fs.truncate(fd, was) ?? ()
             fail e
         } }
-        // The folder has to know about a new file as well.
-        if was == 0 { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))? }
+        if was == 0 { sync_folder(path)? }
     }
     was
 }
@@ -204,10 +211,9 @@ priv fn record_end(log: [u8], at: u64) -> Option<u64> {
     if day > 80_000 || std.hash.crc32c(log[at + 8..end]) != std.bytes.load_u32_le(log, at + 4) { .None } else { .Some(end) }
 }
 
-/// Reads a log back into the table. What a crash cut off at the end is taken away. If something damaged a record before
-/// that, the others still count.
-priv fn Shard.replay(mut s: Shard, path: str, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let log = std.sys.Fs.read(path)?
+/// Reads a log back into the table. If something damaged a record, the others still count. `logged` is where the last good
+/// one ends. Returns how many bytes before that are damaged.
+priv fn Shard.replay(mut s: Shard, log: [u8]) -> u64 {
     let at: u64 = 0
     let good: u64 = 0
     let lost: u64 = 0
@@ -219,18 +225,25 @@ priv fn Shard.replay(mut s: Shard, path: str, write: bool) -> u64 needs { std.sy
         lost += at - good
         let from = at + LOG_HEAD
         let extra = std.bytes.load_u16_le(log, at + 18).to_u64()
-        let d = Delivery { kind: log[at + 16], packed: log[at + 17], now: std.bytes.load_u64_le(log, at + 8).to_i64(), extra: std.text.from_utf8_lossy(log.view_range(from, from + extra)) }
+        let d = Delivery { kind: log[at + 16], packed: log[at + 17], now: std.bytes.load_u64_le(log, at + 8).to_i64(), extra: std.text.from_utf8_lossy(log[from..from + extra]) }
         // It was read before, so it can be read again.
-        let _: Option<u64> = try take_in(mut s.table, log.view_range(from + extra, end), d)
+        let _: Option<u64> = try take_in(mut s.table, log[from + extra..end], d)
         at = end
         good = end
     }
-    if good < log.len() && write {
+    s.logged = good
+    lost
+}
+
+/// The same from a file, for the server. What a crash cut off at the end is taken away.
+priv fn Shard.reopen(mut s: Shard, path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = std.sys.Fs.read(path)?
+    let lost = s.replay(log)
+    if s.logged < log.len() {
         let fd = std.sys.Fs.open(path, .ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.truncate(fd, good)?
+        std.sys.Fs.truncate(fd, s.logged)?
     }
-    s.logged = good
     lost
 }
 
@@ -304,6 +317,7 @@ priv fn Shard.write_block(mut s: Shard, dir: str, i: u64, day: i64) -> BlockRef 
     s.table = Table.new()
     s.logged = 0
     s.dirty = false
+    s.named = false
     s.age = 0
     BlockRef { day, info }
 }
@@ -380,50 +394,116 @@ priv fn next_block(fd: std.os.Fd, from: u64, size: u64) -> Option<u64> needs { s
     .None
 }
 
-/// Opens a folder. Without `write` it only looks, and leaves every file as it is.
-priv fn open_tables(dir: str, write: bool) -> Shared<Tables> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    if write {
-        std.sys.Fs.make_dir_all("$dir/days")?
-        std.sys.Fs.make_dir_all("$dir/logs")?
+/// Whether another version of this program wrote the blocks of a folder, in another way. The first file tells.
+pub fn is_foreign(dir: str) -> bool needs { std.sys.Fs } {
+    let days: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("$dir/days")
+    for d in days ?? [] {
+        let files: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("$dir/days/${d.name}")
+        for f in files ?? [] {
+            if !f.name.ends_with(".saw") { continue }
+            let head = std.bytes.Bytes.new()
+            let read: Option<()> = try {
+                let fd = std.sys.Fs.open("$dir/days/${d.name}/${f.name}", .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                read_some(fd, 0, MAGIC.len(), mut head)?
+            }
+            if read is .Some(_) && head.len() == MAGIC.len() { return std.bytes.eq(head.view_range(0, 6), MAGIC[..6]) && !std.bytes.eq(head, MAGIC) }
+        }
     }
-    let blocks: Vec<BlockRef> = []
-    let gens: Vec<u64> = Vec.filled(SHARDS, 1)
+    false
+}
+
+/// All blocks of a folder, and how many bytes are damaged.
+priv fn read_days(dir: str, write: bool, mut blocks: Vec<BlockRef>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let lost: u64 = 0
     for d in std.sys.Fs.list("$dir/days")? {
         let .Some(day) = parse_day(d.name) else { continue }
         for f in std.sys.Fs.list("$dir/days/${d.name}")? { if f.name.ends_with(".saw") { lost += read_file("$dir/days/${d.name}/${f.name}", day, write, mut blocks)? } }
     }
-    for b in blocks { if b.info.shard < SHARDS && b.info.gen >= gens[b.info.shard] { gens[b.info.shard] = b.info.gen + 1 } }
+    lost
+}
+
+/// The logs of a folder, each with its table and which one it is.
+priv fn list_logs(dir: str) -> Vec<(u64, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let logs: Vec<(u64, u64)> = []
+    for f in std.sys.Fs.list("$dir/logs")? { if parse_log_name(f.name) is .Some(x) && x.0 < SHARDS { logs.push(x) } }
+    logs
+}
+
+priv fn tables_of(dir: str, shards: Vec<Shard>, blocks: Vec<BlockRef>, lost: u64) -> Shared<Tables> {
     let imported: u64 = 1
     for b in blocks { if b.info.shard == SHARDS { imported = std.num.max(imported, b.info.gen + 1) } }
-    // The block before a log can be gone, with its day.
-    let logs: Vec<(u64, u64)> = []
-    for f in std.sys.Fs.list("$dir/logs")? {
-        let .Some((shard, gen)) = parse_log_name(f.name) else { continue }
-        if shard >= SHARDS { continue }
-        logs.push((shard, gen))
-        if gen > gens[shard] { gens[shard] = gen }
+    let all: Vec<std.sync.CachePadded<Mutex<Shard>>> = Vec.with_capacity(SHARDS)
+    for s in shards { all.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(s.clone()))) }
+    std.sync.Shared.new(Tables { dir: dir.clone(), shards: all, blocks: std.sync.Mutex.new(blocks.clone()), imported: std.sync.Atomic.new<u64>(imported), loose: std.sync.Mutex.new<Vec<str>>([]), full: std.sync.Atomic.new<bool>(false), refused: std.sync.Atomic.new<u64>(0), asking: std.sync.Atomic.new<u64>(0), damaged: lost })
+}
+
+/// Opens a folder to look at. The server can be packing a table into a block at the same time, so the logs are read first:
+/// then every line is in one of the two, or in both, and that shows.
+priv fn look_at_tables(dir: str) -> Shared<Tables> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let logs: Vec<(u64, u64, Vec<u8>)> = []
+    for (shard, gen) in list_logs(dir)? {
+        let log: Option<Vec<u8>> = try std.sys.Fs.read(log_path(dir, shard, gen))
+        if log is .Some(b) { logs.push((shard, gen, b.clone())) }
     }
-    let shards: Vec<std.sync.CachePadded<Mutex<Shard>>> = Vec.with_capacity(SHARDS)
-    errdefer drop_shards(move shards)
+    let blocks: Vec<BlockRef> = []
+    let lost = read_days(dir, false, mut blocks)?
+    let shards: Vec<Shard> = [Shard { table: Table.new(), gen: std.u64.MAX } for _ in 0..SHARDS]
+    for (shard, gen, log) in logs {
+        if blocks.find_index({ b => b.info.shard == shard && b.info.gen == gen }) is .Some(i) {
+            if whole_on_disk(dir, blocks[i])? { continue }
+            blocks.retain({ x => !(x.info.shard == shard && x.info.gen == gen) })
+        }
+        shards[shard].gen = gen
+        lost += shards[shard].replay(log)
+    }
+    tables_of(dir, shards, blocks, lost)
+}
+
+/// Opens a folder to write in.
+priv fn open_tables(dir: str) -> Shared<Tables> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/days")?
+    std.sys.Fs.make_dir_all("$dir/logs")?
+    let blocks: Vec<BlockRef> = []
+    let lost = read_days(dir, true, mut blocks)?
+    let gens: Vec<u64> = Vec.filled(SHARDS, 1)
+    for b in blocks { if b.info.shard < SHARDS && b.info.gen >= gens[b.info.shard] { gens[b.info.shard] = b.info.gen + 1 } }
+    // The block before a log can be gone, with its day.
+    let logs = list_logs(dir)?
+    for (shard, gen) in logs { if gen > gens[shard] { gens[shard] = gen } }
+    let shards: Vec<Shard> = []
     for i in 0..SHARDS {
         let s = Shard { table: Table.new(), gen: gens[i] }
-        if logs.contains((i, gens[i])) { lost += s.replay(log_path(dir, i, s.gen), write)? }
-        shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(move s)))
+        if logs.contains((i, gens[i])) { lost += s.reopen(log_path(dir, i, s.gen))? }
+        shards.push(move s)
     }
-    // An older log was only waiting to be removed, because its lines are in a block. If that block isn't there, because it
-    // was half written, the log makes it again.
-    if write { for (shard, gen) in logs {
+    for (shard, gen) in logs {
         if gen >= gens[shard] { continue }
-        if blocks.any({ b => b.info.shard == shard && b.info.gen == gen }) {
-            std.sys.Fs.remove(log_path(dir, shard, gen))?
-            continue
+        // An older log was only waiting to be removed, because its lines are in a block. But after a power cut that block
+        // can have a hole in the middle, so first it has to prove that it is whole. If not, the log makes it again.
+        if blocks.find_index({ b => b.info.shard == shard && b.info.gen == gen }) is .Some(i) {
+            let b = blocks[i]
+            if whole_on_disk(dir, b)? {
+                std.sys.Fs.remove(log_path(dir, shard, gen))?
+                continue
+            }
+            take_away(dir, b)?
+            blocks.retain({ x => !(x.info.shard == shard && x.info.gen == gen) })
         }
         let s = Shard { table: Table.new(), gen }
-        lost += s.replay(log_path(dir, shard, gen), true)?
+        lost += s.reopen(log_path(dir, shard, gen))?
         if s.table.rows() > 0 { blocks.push(s.write_block(dir, shard, day_of(std.time.wall_ns()))?) }
-    } }
-    std.sync.Shared.new(Tables { dir: dir.clone(), shards, blocks: std.sync.Mutex.new(move blocks), imported: std.sync.Atomic.new<u64>(imported), loose: std.sync.Mutex.new<Vec<str>>([]), full: std.sync.Atomic.new<bool>(false), refused: std.sync.Atomic.new<u64>(0), asking: std.sync.Atomic.new<u64>(0), damaged: lost })
+    }
+    tables_of(dir, shards, blocks, lost)
+}
+
+priv fn whole_on_disk(dir: str, b: BlockRef) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { provide { Source.File(file_path(dir, b.day, b.info.shard)) } { all_there(b.info) } }
+
+/// Takes a block out of its file. It is the last one, unless others came behind it since.
+priv fn take_away(dir: str, b: BlockRef) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file_path(dir, b.day, b.info.shard), .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.size(fd)? == b.info.at + b.info.len { std.sys.Fs.truncate(fd, b.info.at)? } else { let _ = std.sys.Fs.write_at(fd, b.info.at, "        ")? }
 }
 
 priv fn close_tables(move t: Shared<Tables>) {
@@ -443,6 +523,8 @@ priv fn Shard.sync(mut s: Shard, dir: str, i: u64) needs { std.sys.Fs } fails { 
     let fd = std.sys.Fs.open(log_path(dir, i, s.gen), .ReadWrite)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.sync(fd, .Ordered)?
+    if !s.named { sync_folder(log_path(dir, i, s.gen))? }
+    s.named = true
     s.dirty = false
 }
 
@@ -455,7 +537,7 @@ priv fn Tables.sync(t: Tables) needs { std.sys.Fs } fails { std.sys.IoError } {
         let fd = std.sys.Fs.open(path, .ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.sync(fd, .Ordered)?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+        sync_folder(path)?
     }
 }
 
@@ -561,7 +643,7 @@ priv fn Tables.totals(t: Tables) -> Totals {
 
 /// Keeps everything in one folder.
 pub layer Store.Disk(move dir: str): Store needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let tables: Shared<Tables> = open_tables(dir, true)?
+    let tables: Shared<Tables> = open_tables(dir)?
     defer close_tables(move tables)
 
     fn add(body: [u8], d: Delivery) -> u64 fails { Refused } {
@@ -608,7 +690,7 @@ pub layer Store.Disk(move dir: str): Store needs { std.sys.Fs, std.sys.Clock } f
 
 /// The same folder, to look at only. Another program may be writing in it.
 pub layer Store.Look(move dir: str): Store needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let tables: Shared<Tables> = open_tables(dir, false)?
+    let tables: Shared<Tables> = look_at_tables(dir)?
     defer close_tables(move tables)
 
     fn add(_body: [u8], _d: Delivery) -> u64 fails { Refused } { fail Refused { status: 503, why: "This folder is only being looked at" } }
@@ -737,6 +819,64 @@ test "what comes behind something damaged is still there" {
             Store.flush(now)?
         }
         provide { Store.Disk(dir.clone()) } { assert count_all()?.0 == 2_003 }
+    }
+}
+
+test "a block that a power cut left with a hole is made again from its log" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("power")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let now = 20_000 * DAY_NS
+        let log = ""
+        let saved: Vec<u8> = []
+        for hole in [0.3f64, 0.6, 0.97] {
+            std.sys.Fs.remove_tree(dir) ?? ()
+            let b = BlockRef { day: 0, info: BlockInfo {} }
+            let file = ""
+            provide { Store.Disk(dir.clone()) } {
+                let _ = send_some(0, 1_000, now)?
+                log = "$dir/logs/${std.sys.Fs.list("$dir/logs")?[0].name}"
+                saved = std.sys.Fs.read(log)?
+                Store.flush(now)?
+                b = Store.blocks(0, std.i64.MAX, [])[0]
+                file = Store.path_of(b)
+            }
+            // The log is still there, and the block has a head and an end, but not all of its middle.
+            std.sys.Fs.write(log, saved.clone())?
+            damage(file, b.info.at + HEAD + ((b.info.len - HEAD - 14).to_f64() * hole).to_u64())?
+            provide { Store.Look(dir.clone()) } { assert count_all()? == (1_000, 0) }
+            provide { Store.Disk(dir.clone()) } { assert count_all()? == (1_000, 0) && Store.totals().blocks == 1 }
+            provide { Store.Disk(dir.clone()) } {
+                assert count_all()? == (1_000, 0) && std.sys.Fs.list("$dir/logs")?.len() == 0
+                assert answer(Question { filter: parse_search("15*")?, from: 0, to: std.i64.MAX })?.total == 11
+            }
+        }
+    }
+}
+
+test "a folder from another version is left alone" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("foreign")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let now = 20_000 * DAY_NS
+        let file = ""
+        assert !is_foreign(dir)
+        provide { Store.Disk(dir.clone()) } {
+            let _ = send_some(0, 100, now)?
+            Store.flush(now)?
+            file = Store.path_of(Store.blocks(0, std.i64.MAX, [])[0])
+        }
+        assert !is_foreign(dir)
+        let b = std.sys.Fs.read(file)?
+        b[7] = '9'
+        std.sys.Fs.write(file, b.clone())?
+        assert is_foreign(dir)
+        // Something damaged isn't from another version.
+        b[2] = 'x'
+        std.sys.Fs.write(file, b)?
+        assert !is_foreign(dir)
     }
 }
 
