@@ -15,9 +15,43 @@ pub struct Ask {
 /// A value from the address, or nothing.
 pub fn Ask.get(a: Ask, key: str) -> str { std.url.query_param(a.query, key) ?? "" }
 
-pub layer Front: http.App needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/health", 1)? }
-    fn handle(mut req: http.Request) -> http.Response { open_door(req) }
+/// Takes lines and hands out the page. Questions go to other threads, so that nobody who sends lines waits for one.
+pub layer Front: http.Exchange needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // Datadog's and Loki's senders use addresses under `/api/` too. Those two are for lines.
+        b.add(.Post, "/api/v2/logs", 1)?
+        b.add(.Post, "/api/prom/push", 2)?
+        b.add_with_plan(.Post, "/api/*what", 3, .Worker {})?
+        b.add_with_plan(.Get, "/api/*what", 4, .Worker {})?
+        b.add_with_plan(.Post, "/mcp", 5, .Worker {})?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(open_door(req)) }
+}
+
+pub layer Thinker: http.WorkerHandler needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(open_door(req)) }
+}
+
+/// Ends a server when somebody wants that.
+priv layer Until(stop: std.sync.Atomic<bool>): http.Ticker { fn on_tick(_now_ms: u64) -> http.TickAction { if stop.load(.Relaxed) { .Stop } else { .Continue } } }
+
+/// Serves until `stop`, with two threads for questions.
+pub fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.Atomic<bool>) needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Client } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: 2, offload: http.OffloadOptions { max_in_flight: 64 }, max_response_bytes: 256 * 1024 * 1024 })?
+    defer pool.release()
+    let done: Result<(), std.sys.IoError> = scope {
+        let crew = fork { provide { http.SseHub.None, Thinker } { pool.run() } }
+        let served = provide { http.SseHub.None, http.PipeLane.None, Front, Until(stop), http.WorkerLane.FromPool(pool) } {
+            try { .Ok(http.serve_exchange_on(listener, how)?) } catch {
+                std.sys.IoError { path, kind } => .Err(std.sys.IoError { path, kind })
+                _ => .Ok(())
+            }
+        }
+        pool.close()
+        crew.join_ok()
+        served
+    }
+    done?
 }
 
 priv fn json_text(status: u16, text: str) -> http.Response { http.Response.text(status, text.clone()).with_content_type("application/json") }

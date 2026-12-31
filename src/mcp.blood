@@ -89,6 +89,7 @@ priv fn use_tool(tool: str, args: str, now: i64) -> str needs { Store, Desk, std
             let a = answer(q)?
             let out = "${with_commas(a.total)} lines fit${if a.total > a.lines.len() { ", and these are the ${if q.newest { "newest" } else { "oldest" }} ${a.lines.len()}" } else { "" }}. $clock"
             for l in a.lines { out.push("\n\n${say_line(l)}") }
+            out.push(say_warning(a))
             out
         }
         "count_logs" => {
@@ -107,6 +108,7 @@ priv fn use_tool(tool: str, args: str, now: i64) -> str needs { Store, Desk, std
                 out.push("\n${with_commas(p.count)} | ${say_status(p.status)} | ${say_pattern(p.text)} | ${cut_text(p.sample, 300)}")
             }
             if a.silent > 0 { out.push("\n${with_commas(a.silent)} | | lines without a message |") }
+            out.push(say_warning(a))
             out
         }
         "log_fields" => {
@@ -131,6 +133,8 @@ priv fn use_tool(tool: str, args: str, now: i64) -> str needs { Store, Desk, std
         _ => fail Bad { why: "There is no tool $tool" }
     }
 }
+
+priv fn say_warning(a: Answer) -> str { if a.lost == 0 { "" } else { "\n\n${a.warning()}" } }
 
 /// The search and the time that a tool was asked about.
 priv fn asked(c: std.json.Cursor, now: i64, from: str) -> Question fails { Bad, SearchError, std.json.Bad } {
@@ -193,6 +197,7 @@ priv fn count_logs(c: std.json.Cursor, now: i64) -> str needs { Store, std.sys.F
         out.push("\n${std.text.join(cells, " | ")}")
     }
     if rows.len() > limit { out.push("\n(${with_commas(rows.len() - limit)} more rows)") }
+    out.push(say_warning(a))
     out
 }
 

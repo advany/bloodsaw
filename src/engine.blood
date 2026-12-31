@@ -71,10 +71,19 @@ pub struct Answer {
     pub patterns: Vec<Pattern> = []
     /// Lines without a message, which have no pattern.
     pub silent: u64 = 0
+    /// Lines in blocks that can't be read, because the disk or something else damaged them, and what is wrong.
+    pub lost: u64 = 0
+    pub why: str = ""
 }
+
+/// What somebody should know about this answer, or nothing.
+pub fn Answer.warning(a: Answer) -> str { if a.lost == 0 { "" } else { "${with_commas(a.lost)} lines can't be read, and aren't in this answer. ${a.why}" } }
 
 /// Why there is no answer.
 pub struct NoAnswer { pub why: str }
+
+/// Blocks that turned out to be damaged, and why.
+priv struct Broken { blocks: Vec<(BlockRef, str)> }
 
 /// A field with more different values than this can't be grouped by.
 const MOST_GROUPS: u64 = 1_000_000
@@ -134,6 +143,7 @@ pub struct State {
     cuts: Vec<CutState> = []
     patterns: PatternState = PatternState {}
     failed: Option<str> = .None
+    broken: Vec<(BlockRef, str)> = []
 }
 
 priv fn Question.new_state(q: Question) -> State {
@@ -530,7 +540,7 @@ pub fn Line.get(l: Line, key: str) -> str {
 }
 
 /// Reads the fields of the lines that are in blocks.
-priv fn read_picks(move picks: Vec<Pick>) -> Vec<Line> needs { Store, std.sys.Fs, std.tasks.Tasks } fails { NoAnswer } {
+priv fn read_picks(move picks: Vec<Pick>) -> Vec<Line> needs { Store, std.sys.Fs, std.tasks.Tasks } fails { Broken } {
     // The lines of one block together, so that it is opened once.
     let jobs: Vec<Vec<u64>> = []
     for i in 0..picks.len() {
@@ -541,21 +551,21 @@ priv fn read_picks(move picks: Vec<Pick>) -> Vec<Line> needs { Store, std.sys.Fs
     let next = std.sync.Atomic.new<u64>(0)
     let done = std.tasks.run_workers(std.num.clamp(jobs.len(), 1, std.num.max(std.tasks.Tasks.width(), 1)), { _ =>
         let out: Vec<(u64, Line)> = []
-        let bad: Option<str> = .None
+        let bad: Vec<(BlockRef, str)> = []
         loop {
             let j = next.fetch_add(1, .Relaxed)
             if j >= jobs.len() { break }
             let .Some(b) = picks[jobs[j][0]].block else { continue }
             match try lines_of(b, [(picks[i].id, picks[i].row) for i in jobs[j]]) {
                 .Ok(some) => { for k in 0..some.len() { out.push((jobs[j][k], some[k].clone())) } }
-                .Err(e) => bad = .Some(e.what.clone())
+                .Err(e) => bad.push((b, e.what.clone()))
             }
         }
         (out, bad)
     })
     let lines: Vec<Option<Line>> = [p.line.clone() for p in picks]
     for (some, bad) in done {
-        if bad is .Some(why) { fail NoAnswer { why: why.clone() } }
+        if bad.len() > 0 { fail Broken { blocks: bad.clone() } }
         for (i, l) in some { lines[i] = .Some(l.clone()) }
     }
     let out: Vec<Line> = []
@@ -709,7 +719,7 @@ pub fn Question.visit_table(q: Question, mut t: Table, mut s: State, shard: u64,
 }
 
 /// Works through one block of a file.
-priv fn Question.read_block(q: Question, b: BlockRef, mut s: State) needs { Store, std.sys.Fs } fails { NoAnswer } {
+priv fn Question.read_block(q: Question, b: BlockRef, mut s: State) needs { Store, std.sys.Fs } {
     try {
         provide { Source.File(Store.path_of(b)) } {
             if !b.may_have(q.filter)? {
@@ -721,18 +731,37 @@ priv fn Question.read_block(q: Question, b: BlockRef, mut s: State) needs { Stor
         }
     } catch {
         // A day that was just forgotten has no file any more.
-        std.sys.IoError { path, kind } => if !(kind is .NotFound) { fail NoAnswer { why: "$path: ${std.text.show(kind)}" } }
-        Damaged { what } => fail NoAnswer { why: what }
-        NoAnswer { why } => fail NoAnswer { why }
+        std.sys.IoError { path, kind } => if !(kind is .NotFound) { s.broken.push((b, "$path: ${std.text.show(kind)}.")) }
+        Damaged { what } => s.broken.push((b, what.clone()))
+        NoAnswer { why } => s.failed = .Some(why.clone())
     }
 }
 
-/// Answers a question, on as many threads as there are.
+/// Answers a question, on as many threads as there are. Damaged blocks are left out, and the answer says so.
 pub fn answer(q: Question) -> Answer needs { Store, std.sys.Fs, std.tasks.Tasks } fails { NoAnswer } {
+    let bad: Vec<(BlockRef, str)> = []
+    loop {
+        try {
+            let a = answer_without(q, bad)?
+            for (b, why) in bad {
+                a.lost += b.info.rows
+                a.why = why.clone()
+            }
+            return a
+        } catch {
+            NoAnswer { why } => fail NoAnswer { why }
+            // A block may have been counted for a part already, so it starts all over.
+            Broken { blocks } => for b in blocks { bad.push(b.clone()) }
+        }
+    }
+}
+
+priv fn answer_without(q: Question, bad: Vec<(BlockRef, str)>) -> Answer needs { Store, std.sys.Fs, std.tasks.Tasks } fails { NoAnswer, Broken } {
     let a = Answer {}
     // First what is in memory. A table that becomes a block in the meantime is only counted here.
     let next = std.sync.Atomic.new<u64>(0)
-    let width = std.num.max(std.tasks.Tasks.width(), 1)
+    let width = std.num.max(std.tasks.Tasks.width() / Store.begin(), 1)
+    defer Store.end()
     let hot = std.tasks.run_workers(std.num.min(width, 4), { _ =>
         let s = q.new_state()
         let gens: Vec<(u64, u64, u64)> = []
@@ -754,6 +783,7 @@ pub fn answer(q: Question) -> Answer needs { Store, std.sys.Fs, std.tasks.Tasks 
         }
     }
     let blocks = Store.blocks(q.from, q.to, gens)
+    if bad.len() > 0 { blocks.retain({ b => !bad.any({ x => x.0.info.shard == b.info.shard && x.0.info.gen == b.info.gen }) }) }
     a.blocks = blocks.len()
     for b in blocks { a.scanned += b.info.rows }
     let short = q.is_short()
@@ -766,12 +796,12 @@ pub fn answer(q: Question) -> Answer needs { Store, std.sys.Fs, std.tasks.Tasks 
         let s = q.new_state()
         loop {
             let i = turn.fetch_add(1, .Relaxed)
-            if i >= blocks.len() || s.failed is .Some(_) { break }
+            if i >= blocks.len() || s.failed is .Some(_) || s.broken.len() > 0 { break }
             if short {
                 let far = edge.load(.Relaxed)
                 if if q.newest { blocks[i].info.max_ts < far } else { blocks[i].info.min_ts > far } { break }
             }
-            if (try q.read_block(blocks[i], mut s)) is .Err(e) { s.failed = .Some(e.why.clone()) }
+            q.read_block(blocks[i], mut s)
             if q.lines > 0 && s.picks.len() >= q.lines {
                 let ts = s.picks[q.lines - 1].id.ts
                 let far = edge.load(.Relaxed)
@@ -783,6 +813,7 @@ pub fn answer(q: Question) -> Answer needs { Store, std.sys.Fs, std.tasks.Tasks 
     })
     for s in move cold { q.merge(mut state, s) }
     if state.failed is .Some(why) { fail NoAnswer { why: why.clone() } }
+    if state.broken.len() > 0 { fail Broken { blocks: state.broken.clone() } }
     a.total = state.total
     a.skipped = state.skipped
     let picks = std.mem.take(mut state.picks)
@@ -799,6 +830,7 @@ priv fn Question.merge(q: Question, mut into: State, s: State) {
     into.total += s.total
     into.skipped += s.skipped
     if into.failed is .None { into.failed = s.failed.clone() }
+    for b in s.broken { into.broken.push(b.clone()) }
     for p in s.picks { into.picks.push(p.clone()) }
     q.sort_picks(mut into.picks)
     for i in 0..s.cuts.len() {

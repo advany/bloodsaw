@@ -163,7 +163,7 @@ priv fn search_events(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, st
         if i > 0 { out.push_byte(',') }
         push_event(mut out, a.lines[i])
     }
-    out.push_str("],\"meta\":{\"elapsed\":${(std.perf.now_ns() - t0) / 1_000_000},\"status\":\"done\"")
+    out.push_str("],\"meta\":{\"elapsed\":${(std.perf.now_ns() - t0) / 1_000_000},\"status\":\"done\"${warnings(a)}")
     if a.lines.len() == q.lines { out.push_str(",\"page\":{\"after\":${std.json.encode(a.lines[a.lines.len() - 1].id.show())}}") }
     out.push_str("}}")
     std.bytes.Bytes.into_str_lossy(move out)
@@ -239,6 +239,9 @@ pub fn read_measure(kind: str, metric: str) -> Option<Measure> fails { Bad } {
     .Some(Measure { kind: k, field: metric.clone(), share })
 }
 
+/// As Datadog says that an answer isn't complete.
+priv fn warnings(a: Answer) -> str { if a.lost == 0 { "" } else { ",\"warnings\":[{\"code\":\"damaged\",\"title\":\"Some lines can't be read\",\"detail\":${std.json.encode(a.warning())}}]" } }
+
 /// `POST /api/v2/logs/analytics/aggregate`
 priv fn aggregate(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad, Bad, SearchError, NoAnswer } {
     let c = std.json.Cursor.new(body)
@@ -292,7 +295,7 @@ priv fn aggregate(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sy
     for (m, step) in wants { if step == 0 && m is .Some(_) { totals += 1 } }
     let kept = choose_groups(groups, limits, sorts, totals, 0)
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"meta\":{\"status\":\"done\",\"elapsed\":${(std.perf.now_ns() - t0) / 1_000_000}},\"data\":{\"buckets\":[")
+    out.push_str("{\"meta\":{\"status\":\"done\",\"elapsed\":${(std.perf.now_ns() - t0) / 1_000_000}${warnings(a)}},\"data\":{\"buckets\":[")
     for i in 0..kept.len() {
         let g = kept[i].clone()
         if i > 0 { out.push_byte(',') }
@@ -402,7 +405,7 @@ priv fn view(body: Vec<u8>, ask: Ask, t0: u64) -> str needs { Store, std.sys.Fs,
     }
     let a = answer(q)?
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"from\":${q.from / MS},\"to\":${q.to / MS},\"total\":${a.total},\"scanned\":${a.scanned},\"blocks\":${a.blocks},\"skipped\":${a.skipped},\"lines\":[")
+    out.push_str("{\"from\":${q.from / MS},\"to\":${q.to / MS},\"total\":${a.total},\"scanned\":${a.scanned},\"blocks\":${a.blocks},\"skipped\":${a.skipped},\"warning\":${std.json.encode(a.warning())},\"lines\":[")
     for i in 0..a.lines.len() {
         if i > 0 { out.push_byte(',') }
         push_line(mut out, a.lines[i])
