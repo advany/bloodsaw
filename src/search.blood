@@ -15,6 +15,8 @@ pub enum Expr {
     Not(Vec<Expr>),
     /// Words that follow each other in a text.
     Text { place: Scope, seq: Vec<Piece> },
+    /// The whole message: these words and no others, with a star for any one word.
+    Whole(Vec<Piece>),
     /// A test on one field. With `loose`, large and small letters are the same.
     Field { key: str, loose: bool, must: Test },
 }
@@ -268,6 +270,14 @@ priv fn condition(key: str, value: Raw) -> Expr fails { SearchError } {
         let place: Scope = if key == "" { .Main } else if key == "*" { .Everywhere } else { .Message }
         if key == "message" && value is .Bare(b) && b.len() == 1 && b[0] == STAR { return .Field { key: "message", loose: true, must: .Exists } }
         return words(place, value)?
+    }
+    // Not Datadog's: the page writes this for lines that look alike.
+    if key == "pattern" {
+        let .Quoted(s) = value else { fail SearchError { why: "pattern: needs the words of a line between quotation marks, with a star for each word that changes" } }
+        let seq: Vec<Piece> = []
+        for w in s.split(" ") { if w.len() > 0 { seq.push(if w == "*" { .Like([STAR]) } else { .Word(std.text.lower(w)) }) } }
+        if seq.len() == 0 { fail SearchError { why: "pattern: needs at least one word" } }
+        return .Whole(move seq)
     }
     if key.contains("*") || key.contains("?") { fail SearchError { why: "The name of a field can't have a star: $key" } }
     if key == "index" { fail SearchError { why: "Bloodsaw has no indexes, so index: means nothing here" } }
@@ -526,6 +536,7 @@ pub fn Expr.show(e: Expr) -> str {
         .And(list) => "(${std.text.join([x.show() for x in list], " & ")})"
         .Or(list) => "(${std.text.join([x.show() for x in list], " | ")})"
         .Not(list) => "!${list[0].show()}"
+        .Whole(seq) => "whole<${std.text.join([if p is .Word(w) { w.clone() } else { "*" } for p in seq], " ")}>"
         .Text { place, seq } => {
             let parts: Vec<str> = []
             for p in seq { parts.push(match p { .Word(w) => w.clone(), .Like(b) => "~${plain_text(b)}", .Gap => ".." }) }
@@ -572,6 +583,7 @@ test "stars, escapes and signs" {
     assert shown("@http.url_details.path:\"/api/v1/test\"") == "@http.url_details.path!=/api/v1/test" && shown("@a:\"*b*\"") == "@a!=*b*"
     assert shown("@a:hello?world") == "@a!~hello?world" && shown("status:ERR") == "status=error" && shown("status:warning") == "status=warn"
     assert shown("CIDR(@network.client.ip, 13.0.0.0/8, 2001:db8::/32)") == "@network.client.ipin 2 nets"
+    assert shown("pattern:\"GET * took *\"") == "whole<get * took *>"
     assert shown("source:vpc NOT(CIDR(@a,13.0.0.0/8))") == "(source=vpc & !@ain 1 nets)"
 }
 

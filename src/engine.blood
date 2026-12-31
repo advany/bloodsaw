@@ -885,7 +885,7 @@ priv fn join_patterns(s: PatternState, step: i64) -> Vec<Pattern> {
 }
 
 /// Where the words and holes of a pattern are.
-priv fn pieces_of(text: [u8]) -> Vec<(u64, u64)> {
+pub fn pieces_of(text: [u8]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let at: u64 = 0
     while at < text.len() {

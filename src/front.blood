@@ -15,7 +15,7 @@ pub struct Ask {
 /// A value from the address, or nothing.
 pub fn Ask.get(a: Ask, key: str) -> str { std.url.query_param(a.query, key) ?? "" }
 
-pub layer Front: http.App needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub layer Front: http.App needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/health", 1)? }
     fn handle(mut req: http.Request) -> http.Response { open_door(req) }
 }
@@ -31,7 +31,7 @@ priv fn own_address(req: http.Request) -> str {
     "$proto://$host"
 }
 
-priv fn open_door(req: http.Request) -> http.Response needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn open_door(req: http.Request) -> http.Response needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } {
     let path = std.text.from_utf8_lossy(req.path())
     let method = req.method()
     if door_of(path, method, req) is .Some(door) { return take(req, door, path) }
@@ -98,7 +98,7 @@ priv fn cookie_ok(req: http.Request, key: str) -> bool {
     false
 }
 
-priv fn login(req: http.Request, ask: Ask, key: str) -> http.Response {
+priv fn login(req: http.Request, ask: Ask, key: str) -> http.Response needs { Desk } {
     let next = ask.get("next")
     // Only ever go on to a page of this server.
     if !next.starts_with("/") || next.starts_with("//") || next.contains("\\") { next = "/" }
@@ -108,6 +108,8 @@ priv fn login(req: http.Request, ask: Ask, key: str) -> http.Response {
         return http.Response.text(if wrong { 403 } else { 200 }, "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Bloodsaw</title><link rel=\"icon\" href=\"/icon.svg\"><link rel=\"stylesheet\" href=\"/_/$ASSETS/app.css\"><body class=\"door\"><form method=\"post\" action=\"/login?next=${encode(next)}\"><img src=\"/icon.svg\" alt=\"\"><h1>Bloodsaw</h1><label for=\"key\">Your key</label><input id=\"key\" name=\"key\" type=\"password\" autofocus autocomplete=\"current-password\">${if wrong { "<p class=\"bad\">That isn't the key. Bloodsaw prints it when it starts.</p>" } else { "" }}<button>Open</button></form></body></html>")
             .with_content_type("text/html; charset=utf-8").with_added_header("Cache-Control", "no-store")
     }
+    // Alerts put this address in their messages.
+    if Desk.read().home != ask.home { change_desk({ mut s => s.home = ask.home.clone() }) ?? () }
     let secure = if (req.header("x-forwarded-proto") ?? "") == "https" { "; Secure" } else { "" }
     see_other(next).with_added_header("Set-Cookie", "$COOKIE${cookie_value(key)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000$secure")
 }

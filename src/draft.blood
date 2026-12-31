@@ -456,7 +456,9 @@ priv fn Draft.access_line(mut d: Draft, mut t: Table, s: [u8]) -> bool {
             if y > z + 3 && s[z + 3] != '-' { d.field(mut t, "http.useragent", TAG_STR, s[z + 3..y]) }
         }
     }
-    if !d.timed { d.time(mut t, time.ts) }
+    // The sender may know it to the millisecond.
+    let said = t.ts[t.ts.len() - 1]
+    if !d.timed && (said < time.ts || said >= time.ts + SECOND) { d.time(mut t, time.ts) }
     if d.status.len() == 0 { d.status = if code[0] == '5' { "error" } else if code[0] == '4' { "warn" } else { "info" } }
     true
 }

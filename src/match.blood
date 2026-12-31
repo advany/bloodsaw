@@ -77,9 +77,18 @@ pub fn Expr.may_be(e: Expr, has: u64 -> bool from { has } fails E) -> bool fails
             for x in list { if x.may_be(has)? { return true } }
             false
         }
-        .Text { seq, .. } => {
+        .Text { seq, .. } | .Whole(seq) => {
             let scratch: Vec<u8> = []
-            for p in seq { if p is .Word(w) && is_noted(w) && !has(word_hash(w, mut scratch))? { return false } }
+            for p in seq {
+                let .Word(w) = p else { continue }
+                // A UUID was noted by its parts.
+                let at: u64 = 0
+                while next_word(w, at) is .Some(x) {
+                    at = x.to
+                    let word: [u8] = w[x.from..x.to]
+                    if is_noted(word) && !has(word_hash(word, mut scratch))? { return false }
+                }
+            }
             true
         }
         .Field { must, .. } => {
@@ -291,13 +300,14 @@ pub fn Table.select(mut t: Table, e: Expr) -> Rows needs { Source } fails { Dama
             }
         }
         .Text { place, seq } => t.select_words(place, seq)?
+        .Whole(seq) => t.select_whole_lines(seq)?
         .Field { key, loose, must } => t.select_field(key, loose, must)?
     }
 }
 
 priv fn Expr.has_text(e: Expr) -> bool {
     match e {
-        .Text { .. } => true
+        .Text { .. } | .Whole(_) => true
         .And(list) | .Or(list) | .Not(list) => list.any({ x => x.has_text() })
         _ => false
     }
@@ -567,6 +577,50 @@ priv fn Table.select_words(mut t: Table, place: Scope, seq: Vec<Piece>) -> Rows 
     rows
 }
 
+/// The words of a line, with a UUID as one word.
+priv fn line_words(s: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while next_word(s, at) is .Some(w) {
+        at = if uuid_at(s, w.from) { w.from + 36 } else { w.to }
+        out.push((w.from, at))
+    }
+    out
+}
+
+/// Whether a line has exactly these words.
+priv fn is_whole(s: [u8], seq: Vec<Piece>) -> bool {
+    let words = line_words(s)
+    if words.len() != seq.len() { return false }
+    for i in 0..words.len() { if seq[i] is .Word(w) && !word_is(s[words[i].0..words[i].1], w) { return false } }
+    true
+}
+
+priv fn Table.select_whole_lines(mut t: Table, seq: Vec<Piece>) -> Rows needs { Source } fails { Damaged } {
+    let .Some(col) = t.look_up("message") else { return .None }
+    t.need_dict(col)?
+    if t.n > 0 { t.need_holes(col)? }
+    let known: Vec<Known> = []
+    for code in 1..=t.cols[col].dict.len() {
+        let entry = t.cols[col].dict.entry(code)
+        let words = pieces_of(entry[1..])
+        if words.len() != seq.len() {
+            known.push(.No)
+            continue
+        }
+        let fine = true
+        let look = false
+        for i in 0..words.len() {
+            let .Word(w) = seq[i] else { continue }
+            let word = entry[1 + words[i].0..1 + words[i].1]
+            if word[0] >= HOLE_UUID { if has_digit(w) || w.len() == 36 { look = true } else { fine = false } } else if !word_is(word, w) { fine = false }
+            if !fine { break }
+        }
+        known.push(if !fine { .No } else if look { .Look } else { .Yes })
+    }
+    t.by_pattern(col, known, { _, text => is_whole(text, seq) })?
+}
+
 /// A word of a pattern: one that is always there, a hole, or a part of a UUID.
 @derive(Copy)
 priv struct Spot { from: u64, to: u64, hole: u64 = NO_HOLE, part: u64 = 0 }
@@ -784,6 +838,10 @@ priv fn is_true(t: Table, row: u64, e: Expr) -> bool {
             }
             false
         }
+        .Whole(seq) => {
+            for c in t.cols { if c.key == "message" && c.write(row, mut out) != 0 { return is_whole(out, seq) } }
+            false
+        }
         .Field { key, loose, must } => {
             for c in t.cols {
                 out.clear()
@@ -854,7 +912,7 @@ test "a table in memory, a block and plain code all find the same lines" {
     // Ids as they are, in parts, in capitals, and with one letter wrong.
     let id = std.enc.hex_str(std.hash.blake3("5"))
     let uuid = "${id[..8]}-${id[8..12]}-${id[12..16]}-${id[16..20]}-${id[20..32]}"
-    for q in ["trace_id:${id[..32]}", "trace_id:${id[..31]}", "trace_id:${id[..10]}*", uuid.clone(), "\"$uuid failed\"", id[20..32].clone(), id[8..12].clone(), std.text.ascii_upper_str(id[..8].clone()), "*:${id[..32]}", "\"id ${id[..24]} ok\"", "*:\"en nl\""] { asked.push(q.clone()) }
+    for q in ["trace_id:${id[..32]}", "trace_id:${id[..31]}", "trace_id:${id[..10]}*", uuid.clone(), "\"$uuid failed\"", id[20..32].clone(), id[8..12].clone(), std.text.ascii_upper_str(id[..8].clone()), "*:${id[..32]}", "\"id ${id[..24]} ok\"", "*:\"en nl\"", "pattern:\"request * failed timeout after *\"", "pattern:\"request $uuid failed timeout after *\"", "pattern:\"* logged in from größe *\"", "pattern:\"waiting for some time no numbers here\"", "-pattern:\"error status 404 for *\""] { asked.push(q.clone()) }
     let wrong: Vec<str> = []
     provide { Source.Memory(bytes.clone()) } {
         for q in asked {
@@ -879,7 +937,7 @@ test "a table in memory, a block and plain code all find the same lines" {
         let hot = t.in_time(.All, from, from + 100_000_000_000)?
         assert rows.count(3_000) == hot.count(3_000) && rows.count(3_000) > 10
     }
-    assert wrong == []
+    assert std.text.join(wrong, "; ") == ""
 }
 
 test "the notes skip a block without the word" {

@@ -32,6 +32,8 @@ pub struct Settings {
     pub alerts: Vec<Alert> = []
     pub last_alert: u64 = 0
     pub views: Vec<View> = []
+    /// The address that people open the page with, for links in messages.
+    pub home: str = ""
 }
 
 pub shareable service Desk {

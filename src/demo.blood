@@ -1,0 +1,273 @@
+/// A made-up company, to look around in: Midnight Grocer, which brings red things to people who sleep by day. It has seven
+/// programs that each write their logs in another way, as real ones do.
+///
+/// Two things go wrong. Last night at ten past two, a new version of `orders` kept every connection to the database. After
+/// twenty minutes there were none left, until somebody put the old version back an hour later. And right now, the door of a
+/// cellar is open.
+namespace bloodsaw
+
+/// What the story needs to know about time.
+@derive(Copy)
+pub struct Story {
+    /// When the new version came, and when the old one was back.
+    pub release: i64
+    pub rollback: i64
+    /// When the door of the cellar was left open.
+    pub door: i64
+    /// How far the clock on the wall is ahead of UTC.
+    pub offset: i64
+}
+
+const MINUTE: i64 = 60 * SECOND
+const HOUR: i64 = 3600 * SECOND
+
+/// How far local time is ahead of UTC.
+priv fn wall_offset(now: i64) -> i64 needs { std.sys.Clock } {
+    let t: Option<std.time.DateTime> = try std.time.local(std.time.Timestamp { ns: now })
+    let .Some(d) = t else { return 0 }
+    let local = days_from(d.date.year.to_i64(), d.date.month.to_i64(), d.date.day.to_i64()) * 86_400 + d.time.hour.to_i64() * 3600 + d.time.minute.to_i64() * 60 + d.time.second.to_i64()
+    // To the quarter of an hour, because a second may have gone by.
+    let far = local * SECOND - now
+    (far + (if far >= 0 { 450 } else { -450 }) * SECOND) / (900 * SECOND) * (900 * SECOND)
+}
+
+pub fn story_of(now: i64) -> Story needs { std.sys.Clock } {
+    let offset = wall_offset(now)
+    let release = day_of(now + offset) * DAY_NS - offset + 2 * HOUR + 10 * MINUTE
+    while release > now - 2 * HOUR { release -= DAY_NS }
+    // It should be within the last day, whenever somebody looks.
+    if release < now - 22 * HOUR { release = now - 6 * HOUR }
+    Story { release, rollback: release + 63 * MINUTE, door: now - 14 * MINUTE, offset }
+}
+
+/// Numbers that look random, and are the same every time.
+priv struct Dice { x: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice) -> u64 {
+    d.x += 0x9e3779b97f4a7c15
+    std.hash.mix64(d.x)
+}
+
+@overflow(wrap)
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 { (d.roll() >> 11) % n }
+
+priv fn Dice.one_in(mut d: Dice, n: u64) -> bool { d.below(n) == 0 }
+
+/// Mostly small, and sometimes large.
+priv fn Dice.skewed(mut d: Dice, typical: u64) -> u64 {
+    let u = (d.below(1_000_000) + 1).to_f64() / 1_000_000.0
+    (typical.to_f64() * (0.55 - 0.65 * u.ln())).to_u64() + 1
+}
+
+const THINGS: [(str, u64); 12] = [("blood-oranges", 420), ("beetroot", 190), ("tomato-soup", 310), ("cherries", 640), ("red-wine", 1290), ("pomegranate", 280), ("black-pudding", 550), ("cranberry-juice", 340), ("red-cabbage", 210), ("raspberries", 480), ("borscht", 620), ("radishes", 160)]
+const STREETS: [str; 10] = ["Elm Street", "Crypt Lane", "Raven Row", "Mill Road", "Castle Hill", "Old Church Path", "Willow Way", "Harbour Side", "Moor End", "Tower Street"]
+const AGENTS: [str; 5] = ["Mozilla/5.0 (iPhone; CPU iPhone OS 19_2 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/143.0.0.0 Safari/537.36", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/143.0.0.0 Safari/537.36", "Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 Chrome/143.0.0.0 Mobile Safari/537.36", "MidnightApp/5.2.1 (Android 16)"]
+
+/// A request with lines, as the Datadog Agent sends one.
+priv struct Batch { out: std.bytes.Bytes, n: u64 = 0 }
+
+priv fn Batch.say(mut b: Batch, ts: i64, service: str, source: str, host: str, tags: str, status: str, message: str) {
+    b.out.push_byte(if b.n == 0 { '[' } else { ',' })
+    b.n += 1
+    b.out.push_str("{\"message\":")
+    std.json.push_str(mut b.out, message)
+    b.out.push_str(",\"status\":\"$status\",\"timestamp\":${ts / 1_000_000},\"hostname\":\"$host\",\"service\":\"$service\",\"ddsource\":\"$source\",\"ddtags\":\"env:prod,region:eu-west,$tags\"}")
+}
+
+/// `2026-12-31 02:13:05,123`, on the clock of the server.
+priv fn stamp(ts: i64, sep: str) -> str {
+    let s = show_time(ts / 1_000_000 * 1_000_000)
+    "${s[..10]} ${s[11..19]}$sep${s[20..23]}"
+}
+
+/// How busy it is: at night, when the customers are awake, four times as busy as at noon.
+priv fn rush(ts: i64, s: Story) -> f64 {
+    let hour = ((ts + s.offset) % DAY_NS).to_f64() / HOUR.to_f64()
+    let x = (hour - 1.0) / 24.0 * 6.283185307
+    0.9 + 0.62 * x.cos() + 0.1 * (x * 3.0).cos()
+}
+
+/// Whether the new version of `orders` is running, and how much of its connections it has lost, from 0 to 1.
+priv fn leak(ts: i64, s: Story) -> f64 {
+    if ts < s.release || ts > s.rollback { return 0.0 }
+    // A restart after 38 minutes helps for a moment.
+    let since = if ts > s.release + 38 * MINUTE { ts - s.release - 38 * MINUTE + 6 * MINUTE } else { ts - s.release }
+    std.f64.clamp(since.to_f64() / (21 * MINUTE).to_f64(), 0.0, 1.0)
+}
+
+/// Everything that the company logged from one time up to another. The times should be whole seconds.
+pub fn demo_lines(from: i64, to: i64, s: Story) -> (Vec<u8>, u64) {
+    let b = Batch { out: std.bytes.Bytes.with_capacity(1_000_000) }
+    let at = from
+    while at < to {
+        one_second(mut b, at, s)
+        at += SECOND
+    }
+    if b.n == 0 { return ([], 0) }
+    b.out.push_byte(']')
+    (std.bytes.Bytes.into_vec(move b.out), b.n)
+}
+
+priv fn one_second(mut b: Batch, second: i64, s: Story) {
+    let d = Dice { x: std.hash.mix64((second / SECOND).to_u64()) }
+    // On average four requests a second, one after the other.
+    let want = rush(second, s) * 4.0
+    let n = want.to_u64() + (if d.below(1000).to_f64() < (want - want.floor()) * 1000.0 { 1 } else { 0 })
+    let ms: Vec<u64> = [d.below(1000) for _ in 0..n]
+    ms.sort()
+    for m in ms { one_request(mut b, second + m.to_i64() * 1_000_000, s, false, mut d) }
+    // Whoever can't order tries again, and again.
+    if leak(second, s) >= 0.98 { for _ in 0..1 + d.below(4) { one_request(mut b, second + d.below(1000).to_i64() * 1_000_000, s, true, mut d) } }
+    background(mut b, second, s, mut d)
+}
+
+priv fn version_of(ts: i64, s: Story) -> str { if ts >= s.release && ts <= s.rollback { "4.7.0" } else { "4.6.2" } }
+
+priv fn one_request(mut b: Batch, ts: i64, s: Story, buys: bool, mut d: Dice) {
+    let trace = "${std.enc.hex_str(std.hash.blake3("${ts}-${d.x}"))[..32]}"
+    let customer = 1000 + d.below(9000) * (1 + d.below(3))
+    let ip = "10.${20 + d.below(4)}.${d.below(256)}.${1 + d.below(254)}"
+    let agent = AGENTS[d.below(5)].clone()
+    let (thing, price) = THINGS[d.below(12)].clone()
+    let kind = if buys { 99 } else { d.below(100) }
+    let door = "crypt-${1 + d.below(2)}"
+    let shop = "crypt-${3 + d.below(3)}"
+    let web = if ts > s.release + 9 * HOUR { "version:12.4.1" } else { "version:12.4.0" }
+    if kind < 82 {
+        // Somebody looks around.
+        let (path, ms) = if kind < 30 { ("/", d.skewed(14)) } else if kind < 66 { ("/things/$thing", d.skewed(22)) } else if kind < 76 { ("/search?q=${thing.split("-")[0]}&page=${1 + d.below(4)}", d.skewed(60)) } else { ("/api/basket/$customer", d.skewed(9)) }
+        let lost = d.one_in(170)
+        let status: u64 = if lost { 404 } else if d.one_in(40) { 304 } else { 200 }
+        if lost { path = "/things/${thing}-${d.below(90)}" }
+        shop_line(mut b, ts, shop, web, trace, "GET", path, status, ms, customer)
+        door_line(mut b, ts + (ms.to_i64() + 1) * 1_000_000, door, ip, "GET", path, status, 900 + d.below(30_000), agent)
+        return
+    }
+    if kind < 94 {
+        let ms = d.skewed(11)
+        shop_line(mut b, ts, shop, web, trace, "POST", "/api/basket/$customer/add", 201, ms, customer)
+        door_line(mut b, ts + (ms.to_i64() + 1) * 1_000_000, door, ip, "POST", "/api/basket/$customer/add", 201, 120 + d.below(80), agent)
+        return
+    }
+    // An order. This is where it goes wrong at night.
+    let order = 480_000 + ((ts - s.release + 40 * DAY_NS) / (7 * SECOND)).to_u64()
+    let pieces = 1 + d.below(6)
+    let euros = price * pieces + 199
+    let amount = "${euros / 100}.${if euros % 100 < 10 { "0" } else { "" }}${euros % 100}"
+    let orders = "crypt-${6 + d.below(2)}"
+    let tags = "version:${version_of(ts, s)}"
+    let lost = leak(ts, s)
+    let exec = 1 + d.below(40)
+    let wait = if lost >= 0.98 { if d.one_in(7) { d.skewed(4000) } else { 30_000 } } else if lost > 0.55 { d.skewed((lost * 5200.0).to_u64()) } else { d.skewed(38) }
+    if wait >= 29_000 {
+        let end = ts + 30_002 * 1_000_000
+        b.say(end, "orders", "java", orders, tags, "error", "${stamp(end, ",")} ERROR [http-nio-8080-exec-$exec] c.m.orders.OrderService - Could not place order $order for customer $customer
+org.springframework.jdbc.CannotGetJdbcConnectionException: Failed to obtain JDBC Connection
+	at org.springframework.jdbc.datasource.DataSourceUtils.getConnection(DataSourceUtils.java:84)
+	at com.midnightgrocer.orders.OrderRepository.save(OrderRepository.java:71)
+	at com.midnightgrocer.orders.OrderService.place(OrderService.java:118)
+Caused by: java.sql.SQLTransientConnectionException: orders-pool - Connection is not available, request timed out after ${30_000 + d.below(9)}ms (total=20, active=20, idle=0, waiting=${3 + d.below(60)})
+	at com.zaxxer.hikari.pool.HikariPool.createTimeoutException(HikariPool.java:686)")
+        shop_error(mut b, end + 3_000_000, shop, web, trace, "/api/checkout", 502, 30_005, customer, "orders answered 500")
+        door_line(mut b, end + 5_000_000, door, ip, "POST", "/api/checkout", 502, 157, agent)
+        return
+    }
+    let done = ts + wait.to_i64() * 1_000_000
+    b.say(done, "orders", "java", orders, tags, "info", "${stamp(done, ",")} INFO  [http-nio-8080-exec-$exec] c.m.orders.OrderService - Order $order placed by customer $customer: $pieces x $thing, $amount EUR, in ${wait}ms")
+    let pay = d.skewed(190)
+    let paid = done + pay.to_i64() * 1_000_000
+    if d.one_in(45) {
+        let why = if d.one_in(2) { "card expired" } else { "insufficient funds" }
+        b.say(paid, "payments", "go", "crypt-8", "version:2.19.3", "info", "level=warn msg=\"payment declined\" order=$order customer=$customer amount=$amount reason=\"$why\" took=${pay}ms trace_id=$trace")
+        shop_line(mut b, paid + 2_000_000, shop, web, trace, "POST", "/api/checkout", 402, wait + pay + 4, customer)
+        door_line(mut b, paid + 4_000_000, door, ip, "POST", "/api/checkout", 402, 96, agent)
+        return
+    }
+    b.say(paid, "payments", "go", "crypt-8", "version:2.19.3", "info", "level=info msg=\"payment captured\" order=$order customer=$customer amount=$amount took=${pay}ms trace_id=$trace")
+    shop_line(mut b, paid + 2_000_000, shop, web, trace, "POST", "/api/checkout", 200, wait + pay + 4, customer)
+    door_line(mut b, paid + 4_000_000, door, ip, "POST", "/api/checkout", 200, 311 + d.below(40), agent)
+    let bat = 1 + d.below(42)
+    b.say(paid + 90 * SECOND, "bats", "python", "crypt-9", "version:0.31.0", "info", "bat $bat left for ${STREETS[d.below(10)]} ${1 + d.below(120)} with order $order, wind ${d.below(9)}.${d.below(10)} m/s")
+}
+
+/// What Node.js writes with pino.
+priv fn shop_line(mut b: Batch, ts: i64, host: str, tags: str, trace: str, method: str, url: str, status: u64, ms: u64, customer: u64) {
+    let level: u64 = if status >= 500 { 50 } else if status >= 400 { 40 } else { 30 }
+    b.say(ts + ms.to_i64() * 1_000_000, "shop", "nodejs", host, tags, "info", "{\"level\":$level,\"time\":${(ts + ms.to_i64() * 1_000_000) / 1_000_000},\"trace_id\":\"$trace\",\"usr\":{\"id\":$customer},\"http\":{\"method\":\"$method\",\"url\":\"$url\",\"status_code\":$status},\"duration_ms\":$ms,\"msg\":\"request completed\"}")
+}
+
+priv fn shop_error(mut b: Batch, ts: i64, host: str, tags: str, trace: str, url: str, status: u64, ms: u64, customer: u64, why: str) {
+    b.say(ts, "shop", "nodejs", host, tags, "error", "{\"level\":50,\"time\":${ts / 1_000_000},\"trace_id\":\"$trace\",\"usr\":{\"id\":$customer},\"http\":{\"method\":\"POST\",\"url\":\"$url\",\"status_code\":$status},\"duration_ms\":$ms,\"error\":{\"kind\":\"UpstreamError\",\"message\":\"$why\"},\"msg\":\"checkout failed\"}")
+}
+
+/// What nginx writes.
+priv fn door_line(mut b: Batch, ts: i64, host: str, ip: str, method: str, url: str, status: u64, bytes: u64, agent: str) {
+    let t = show_time(ts)
+    let months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let m: u64 = std.num.parse_u64(t[5..7].clone()) ?? 1
+    b.say(ts, "door", "nginx", host, "version:1.29.4", "info", "$ip - - [${t[8..10]}/${months[m - 1]}/${t[..4]}:${t[11..19]} +0000] \"$method $url HTTP/1.1\" $status $bytes \"-\" \"$agent\"")
+}
+
+/// What happens anyway, whether there are customers or not.
+priv fn background(mut b: Batch, second: i64, s: Story, mut d: Dice) {
+    let sec = (second / SECOND).to_u64()
+    let lost = leak(second, s)
+    let tags = "version:${version_of(second, s)}"
+    // The cellars say how warm they are every ten seconds.
+    if sec % 10 == 0 { for room in 1..=4u64 {
+        let base = 3.1 + room.to_f64() * 0.2 + d.below(30).to_f64() / 100.0
+        let open = room == 3 && second >= s.door
+        if open { base += std.f64.clamp((second - s.door).to_f64() / (14 * MINUTE).to_f64(), 0.0, 2.2) * 6.1 }
+        let warm = (base * 10.0).round() / 10.0
+        b.say(second + (room * 40_000_000).to_i64(), "cellar", "python", "crypt-10", "version:1.8.0", "info", "{\"message\":\"${if warm > 7.0 { "cellar-$room is too warm: $warm °C, and the limit is 7.0" } else { "cellar-$room is $warm °C" }}\",\"level\":\"${if warm > 8.5 { "error" } else if warm > 7.0 { "warning" } else { "info" }}\",\"room\":\"cellar-$room\",\"celsius\":$warm,\"door\":\"${if open { "open" } else { "closed" }}\"}")
+    } }
+    if sec % 30 == 7 {
+        let active = std.num.max((lost * 20.0).to_u64(), 1 + d.below(5))
+        let waiting = if lost > 0.9 { 4 + d.below(50) } else { 0 }
+        b.say(second, "orders", "java", "crypt-6", tags, "info", "${stamp(second, ",")} ${if active >= 17 { "WARN " } else { "DEBUG" }} [orders-pool housekeeper] c.zaxxer.hikari.pool.HikariPool - orders-pool - Pool stats (total=20, active=$active, idle=${20 - active}, waiting=$waiting)")
+    }
+    if sec % 300 == 11 { b.say(second, "postgres", "postgresql", "crypt-7", "version:17.2", "info", "${stamp(second, ".")} UTC [812] LOG:  checkpoint complete: wrote ${400 + d.below(3000)} buffers (${1 + d.below(9)}.${d.below(10)}%); write=${20 + d.below(80)}.${d.below(1000)} s, sync=0.0${1 + d.below(80)} s") }
+    if lost >= 0.98 && d.one_in(6) { b.say(second + 311_000_000, "postgres", "postgresql", "crypt-7", "version:17.2", "error", "${stamp(second, ".")} UTC [${20_000 + d.below(9000)}] FATAL:  remaining connection slots are reserved for roles with the SUPERUSER attribute") }
+    if sec % 60 == 1 { b.say(second, "cron", "syslog", "crypt-1", "team:platform", "info", "(root) CMD (/usr/local/bin/rotate-${if d.one_in(2) { "keys" } else { "logs" }} --quiet)") }
+    if d.one_in(400) { b.say(second + 90_000_000, "auth", "go", "crypt-8", "version:3.3.0", "info", "level=warn msg=\"sign in failed\" customer=${1000 + d.below(27_000)} reason=\"wrong password\" ip=10.${20 + d.below(4)}.${d.below(256)}.${1 + d.below(254)}") }
+    let release = s.release / SECOND * SECOND
+    if second == release { b.say(second, "orders", "java", "crypt-6", tags, "info", "${stamp(second, ",")} INFO  [main] c.m.orders.Application - Started orders 4.7.0 in 8.214 seconds: keep connections open between orders") }
+    if second == release + 38 * MINUTE { b.say(second, "orders", "java", "crypt-6", tags, "info", "${stamp(second, ",")} INFO  [main] c.m.orders.Application - Started orders 4.7.0 in 9.020 seconds: restarted by hand") }
+    if second == s.rollback / SECOND * SECOND { b.say(second, "orders", "java", "crypt-6", "version:4.6.2", "info", "${stamp(second, ",")} INFO  [main] c.m.orders.Application - Started orders 4.6.2 in 7.930 seconds: rolled back from 4.7.0") }
+}
+
+/// Fills the folder with what was logged in the last thirty hours.
+pub fn make_demo(now: i64) -> u64 needs { Store, std.sys.Clock, std.tasks.Tasks } {
+    let s = story_of(now)
+    let slice = 4 * MINUTE
+    let slices: u64 = 450
+    let start = now / SECOND * SECOND - slice * slices.to_i64()
+    let made = std.tasks.for_n_bounded(slices, std.num.max(std.tasks.Tasks.width(), 1), { i =>
+        let from = start + slice * i.to_i64()
+        let (body, n) = demo_lines(from, from + slice, s)
+        let done: Option<u64> = if n == 0 { .None } else { try Store.add(body, Delivery { kind: KIND_DATADOG, now }) }
+        done ?? 0
+    })
+    made.fold(0, { sum, n => sum + n })
+}
+
+/// How many errors there are in five minutes.
+priv fn errors_from(from: i64, s: Story) -> u64 {
+    let (body, n) = demo_lines(from, from + 5 * MINUTE, s)
+    let t = Table.new()
+    read_delivery(mut t, body, Delivery { kind: KIND_DATADOG, now: from + HOUR }) ?? ()
+    if t.rows() != n || n < 1_000 { return 99_999 }
+    let good: u64 = 0
+    for i in 0..n { if line_text(t, i).contains("status=error") { good += 1 } }
+    good
+}
+
+test "the company logs the same thing every time, and something goes wrong" {
+    let now: i64 = 1_798_711_872_000_000_000
+    let s = Story { release: now - 5 * HOUR, rollback: now - 5 * HOUR + 63 * MINUTE, door: now - 14 * MINUTE, offset: 0 }
+    assert errors_from(s.release - HOUR, s) == 0
+    assert errors_from(s.release + 25 * MINUTE, s) > 50
+    assert errors_from(s.rollback + 10 * MINUTE, s) == 0
+    assert errors_from(now - 5 * MINUTE, s) > 10
+}

@@ -9,7 +9,7 @@ pub struct Bad { pub why: str }
 
 const MS: i64 = 1_000_000
 
-pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } {
     let t0 = std.perf.now_ns()
     let p = if ask.path.ends_with("/") { ask.path[..ask.path.len() - 1].clone() } else { ask.path.clone() }
     try {
@@ -45,7 +45,7 @@ priv fn body_of(req: http.Request) -> Vec<u8> {
 }
 
 /// Only known names may be there. A spelling mistake shouldn't change a question without a word.
-priv fn only(c: std.json.Cursor, known: [str], where_: str) fails { std.json.Bad, Bad } {
+pub fn only(c: std.json.Cursor, known: [str], where_: str) fails { std.json.Bad, Bad } {
     let f = c
     while f.next_field()? is .Some(x) {
         let name = std.json.key_str(x.key_raw)?
@@ -55,7 +55,7 @@ priv fn only(c: std.json.Cursor, known: [str], where_: str) fails { std.json.Bad
     }
 }
 
-priv fn text_or(c: std.json.Cursor, key: str, other: str) -> str fails { std.json.Bad } {
+pub fn text_or(c: std.json.Cursor, key: str, other: str) -> str fails { std.json.Bad } {
     let .Some(v) = c.opt_field(key)? else { return other.clone() }
     match v.kind()? {
         .Str => v.as_str()?
@@ -66,7 +66,7 @@ priv fn text_or(c: std.json.Cursor, key: str, other: str) -> str fails { std.jso
     }
 }
 
-priv fn number_or(c: std.json.Cursor, key: str, other: u64) -> u64 fails { std.json.Bad } {
+pub fn number_or(c: std.json.Cursor, key: str, other: u64) -> u64 fails { std.json.Bad } {
     let .Some(v) = c.opt_field(key)? else { return other }
     if v.kind()? is .Null { other } else { v.as_u64()? }
 }
@@ -94,7 +94,7 @@ priv fn span_unit(c: u8) -> Option<i64> {
 }
 
 /// `5m`, `1h` or a number of milliseconds.
-priv fn span(s: str) -> i64 fails { Bad } {
+pub fn span(s: str) -> i64 fails { Bad } {
     let b: [u8] = s
     let bad = Bad { why: "\"$s\" isn't a length of time, such as 5m or 1h" }
     if b.len() == 0 { fail bad }
@@ -219,7 +219,7 @@ priv fn push_nested(mut out: std.bytes.Bytes, fields: Vec<(str, u8, str)>) {
 }
 
 /// What Datadog calls a calculation, as a measure. `None` is a plain count.
-priv fn read_measure(kind: str, metric: str) -> Option<Measure> fails { Bad } {
+pub fn read_measure(kind: str, metric: str) -> Option<Measure> fails { Bad } {
     if kind == "count" { return .None }
     let (k, share): (Kind, f64) = match kind {
         "sum" => (Kind.Sum, 0.0)

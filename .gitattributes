@@ -1,0 +1,4 @@
+bench/** linguist-documentation
+docs/** linguist-documentation
+tools/** linguist-documentation
+src/assets.blood linguist-generated

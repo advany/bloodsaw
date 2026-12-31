@@ -123,7 +123,8 @@ priv fn read_options(args: Vec<str>, port: str, data: str) -> Options fails { Us
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, Volume } {
+    // A webhook can be on this machine or in the same network. Only somebody with the key can name one.
+    provide { std.sys.Host, std.tasks.PoolTasks, Volume, tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         try {
             let o = read_options(std.os.args(), std.sys.Env.var("PORT") ?? "", std.sys.Env.var("BLOODSAW_DATA") ?? "")?
             match o.verb {
@@ -202,7 +203,7 @@ pub fn show_size(n: u64) -> str {
 // ---------------------------------------------------------------------------------------------------------
 // The server
 
-priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks, Volume } fails { std.sys.IoError, http.RouteConflict, Busy } {
+priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks, Volume, http.Client } fails { std.sys.IoError, http.RouteConflict, Busy } {
     let guard = lock_folder(o.data)?
     defer std.sys.Fs.close_quiet(move guard)
     provide { Store.Disk(o.data.clone()), Desk.Disk(o.data.clone()) } {
@@ -213,6 +214,15 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks, Volume } fails 
         if o.public_ && Desk.read().send_key.len() == 0 {
             let key = "send_${random_name(32)}"
             change_desk({ mut s => s.send_key = key.clone() })?
+        }
+        let is_demo = o.verb == "demo"
+        if is_demo && Store.totals().lines == 0 {
+            std.sys.Stdio.eprintln("Making up thirty hours in the life of Midnight Grocer …")
+            let _ = make_demo(std.time.wall_ns())
+            Store.flush(std.time.wall_ns())?
+            change_desk({ mut s =>
+                s.views = [View { name: "Failed checkouts", query: "service:shop @http.status_code:>=500" }, View { name: "Slow orders", query: "service:shop @duration_ms:>2000" }, View { name: "Warm cellars", query: "service:cellar @celsius:>7" }]
+            })?
         }
         let addr = if o.public_ { http.ANY_ADDR } else { http.LOOPBACK }
         let listener = http.listen_on(addr, o.port.to_u16())?
@@ -235,7 +245,8 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks, Volume } fails 
         let doors = std.num.max(std.tasks.Tasks.width(), 1)
         scope {
             // One door for every core. A sender may take any of them. The first has no door, and tidies up.
-            let crew = fork { std.tasks.run_workers(doors, { i => if i == 0 { look_after(stop, o) } else { hold_door(listener, how, stop) } }) }
+            // The second watches the alerts, and may have to wait for a webhook.
+            let crew = fork { std.tasks.run_workers(doors + 1, { i => if i == 0 { look_after(stop, o) } else if i == 1 { watch(stop) } else { hold_door(listener, how, stop) } }) }
             provide { Front } { http.serve_on_signals(listener, signals, how, { _ => .Continue }) ?? () }
             stop.store(true, .Relaxed)
             let _ = crew.join_ok()
@@ -245,7 +256,7 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks, Volume } fails 
     }
 }
 
-priv fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.Atomic<bool>) needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.Atomic<bool>) needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Client } {
     provide { Front } {
         let _: Option<()> = try http.serve_on(listener, how, { _ => if stop.load(.Relaxed) { .Stop } else { .Continue } })
     }
@@ -254,6 +265,8 @@ priv fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.At
 /// Work that has to be done now and then: putting lines on the disk for good, and forgetting old days.
 priv fn look_after(stop: std.sync.Atomic<bool>, o: Options) needs { Store, std.sys.Clock, std.tasks.Tasks, Volume } {
     let n: u64 = 0
+    let story: Option<Story> = .None
+    let told: i64 = 0
     while !stop.load(.Relaxed) {
         std.tasks.sleep(std.time.millis(1000)) ?? return
         let now = std.time.wall_ns()
@@ -261,7 +274,29 @@ priv fn look_after(stop: std.sync.Atomic<bool>, o: Options) needs { Store, std.s
         Store.rest(now) ?? ()
         if o.keep > 0 && n % 600 == 0 { let _ = Store.forget(day_of(now) - o.keep.to_i64()) ?? 0 }
         make_room(o, day_of(now))
+        if o.verb == "demo" {
+            // The company goes on, second by second.
+            if story is .None {
+                story = .Some(story_of(now))
+                told = now / SECOND * SECOND
+            }
+            if story is .Some(s) {
+                let to = now / SECOND * SECOND
+                let (body, lines) = demo_lines(told, to, s)
+                if lines > 0 { let _ = Store.add(body, Delivery { kind: KIND_DATADOG, now }) ?? 0 }
+                told = to
+            }
+        }
         n += 1
+    }
+}
+
+priv fn watch(stop: std.sync.Atomic<bool>) needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } {
+    let n: u64 = 0
+    while !stop.load(.Relaxed) {
+        std.tasks.sleep(std.time.millis(1000)) ?? return
+        n += 1
+        if n % EVERY == 0 { check_alerts(std.time.wall_ns()) }
     }
 }
 
