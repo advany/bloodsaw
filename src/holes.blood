@@ -535,6 +535,14 @@ pub fn Stream.push_word(s: Stream, k: u64, pools: Vec<Pool>, mut out: std.bytes.
     }
 }
 
+/// The same, for a stream that isn't unpacked.
+pub fn needs_pools(b: [u8], n: u64) -> bool {
+    if b[0] == POOLED { return true }
+    if b[0] != SHAPE { return false }
+    let words = Words {}
+    parts_in(b, n, mut words).any({ p => p.pool > 0 })
+}
+
 /// Whether its words are in a pool.
 pub fn Stream.needs_pool(s: Stream) -> bool {
     if s.kind == POOLED { return true }
@@ -569,7 +577,13 @@ pub fn same_letters(a: [u8], b: [u8]) -> bool {
 }
 
 @inline
-priv fn equal(a: [u8], b: [u8], loose: bool) -> bool { if loose { same_letters(a, b) } else { std.bytes.eq(a, b) } }
+priv fn equal(a: [u8], b: [u8], loose: bool) -> bool { if loose { same_letters(a, b) || is_high(a) && std.text.lower(std.text.from_utf8_lossy(a)) == std.text.lower(std.text.from_utf8_lossy(b)) } else { std.bytes.eq(a, b) } }
+
+/// Whether there are other characters than those of ASCII. In small letters they can have another length.
+priv fn is_high(s: [u8]) -> bool {
+    for c in s { if c >= 128 { return true } }
+    false
+}
 
 /// The code of a word in a pool, or 0. With `loose`, large and small letters are the same, so there can be more.
 priv fn Pool.codes_of(p: Pool, word: [u8], loose: bool, mut out: Vec<u64>) {
@@ -604,7 +618,7 @@ priv fn Pool.codes_of(p: Pool, word: [u8], loose: bool, mut out: Vec<u64>) {
 
 /// Marks the lines whose word is this one. Returns whether there are any.
 @overflow(wrap)
-pub fn Stream.find(s: Stream, word: [u8], loose: bool, pools: Vec<Pool>, mut hits: Bits) -> bool {
+priv fn Stream.find(s: Stream, word: [u8], loose: bool, pools: Vec<Pool>, mut hits: Bits) -> bool {
     let any = false
     if s.kind == SAME {
         if !equal(s.words.bytes, word, loose) { return false }
@@ -622,65 +636,13 @@ pub fn Stream.find(s: Stream, word: [u8], loose: bool, pools: Vec<Pool>, mut hit
         if any { for k in 0..s.n { if good[s.codes[k].to_u64()] { hits.set(k) } } }
         return any
     }
-    if s.kind == SHAPE {
-        // Take the numbers out of the word, in the same way.
-        let at: u64 = 0
-        let want: Vec<u64> = []
-        for i in 0..s.parts.len() {
-            let piece = s.words.at(i)
-            if at + piece.len() > word.len() || !equal(word[at..at + piece.len()], piece, loose) { return false }
-            at += piece.len()
-            let start = at
-            let x: u64 = 0
-            while at < word.len() && is_digit(word[at]) && at - start < 20 {
-                x = x * 10 + (word[at] - '0').to_u64()
-                at += 1
-            }
-            let len = at - start
-            if len == 0 || len > 19 || (if s.parts[i].width > 0 { len != s.parts[i].width } else { len > 1 && word[start] == '0' }) { return false }
-            if s.parts[i].pool > 0 {
-                let codes: Vec<u64> = []
-                pools[s.parts[i].pool - 1].codes_of("$x", false, mut codes)
-                if codes.len() == 0 { return false }
-                x = codes[0]
-            }
-            want.push(x)
-        }
-        if !equal(word[at..], s.words.at(s.parts.len()), loose) { return false }
-        let x = want[0]
-        let xs = s.parts[0].numbers.view_of()
-        for k in 0..s.n {
-            if xs[k] != x { continue }
-            let all = true
-            for i in 1..want.len() { if s.parts[i].numbers[k] != want[i] { all = false } }
-            if all {
-                hits.set(k)
-                any = true
-            }
-        }
-        return any
-    }
-    if s.kind == POOLED {
-        let codes: Vec<u64> = []
-        pools[s.pool].codes_of(word, loose, mut codes)
-        for code in codes {
-            let xs = s.parts[0].numbers.view_of()
-            for k in 0..s.n {
-                if xs[k] == code {
-                    hits.set(k)
-                    any = true
-                }
-            }
-        }
-        return any
-    }
     // The others are short, or rare. Write each word out, and compare.
     s.test(pools, mut hits, { x => equal(x, word, loose) })
 }
 
 /// Marks the lines whose word passes a test.
 @overflow(wrap)
-pub fn Stream.test(s: Stream, pools: Vec<Pool>, mut hits: Bits, good: [u8] -> bool from { good }) -> bool {
+priv fn Stream.test(s: Stream, pools: Vec<Pool>, mut hits: Bits, good: [u8] -> bool from { good }) -> bool {
     let any = false
     if s.kind == SAME {
         if !good(s.words.bytes) { return false }
@@ -708,6 +670,207 @@ pub fn Stream.test(s: Stream, pools: Vec<Pool>, mut hits: Bits, good: [u8] -> bo
     any
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Finding words in a stream without unpacking all of it
+
+/// Where a part of a `SHAPE` is, and what its numbers mean.
+@derive(Copy)
+priv struct Packed { at: u64, width: u64, pool: u64 }
+
+/// The parts of a `SHAPE`, and in `words` what stands between them.
+priv fn parts_in(b: [u8], n: u64, mut words: Words) -> Vec<Packed> {
+    let at: u64 = 2
+    let parts = b[1].to_u64()
+    words = read_listed(b, mut at, parts + 1)
+    let out: Vec<Packed> = []
+    for _ in 0..parts {
+        out.push(Packed { at: at + 2, width: b[at].to_u64(), pool: b[at + 1].to_u64() })
+        at += 2 + numbers_len(b, at + 2, n)
+    }
+    out
+}
+
+/// Marks the lines whose word is this one. Returns whether there are any.
+pub fn find_in(b: [u8], n: u64, word: [u8], loose: bool, pools: Vec<Pool>, mut hits: Bits) -> bool {
+    if b[0] == SHAPE {
+        let words = Words {}
+        let parts = parts_in(b, n, mut words)
+        if !loose || !is_high(words.bytes) { return look_in_shape(b, n, words, parts, word, true, loose, pools, mut hits) }
+    }
+    if b[0] == POOLED {
+        let codes: Vec<u64> = []
+        pools[b[1].to_u64()].codes_of(word, loose, mut codes)
+        if codes.len() == 0 { return false }
+        let mask: Vec<u8> = Vec.filled(n, 255)
+        keep_some(b, 2, n, [(c, c) for c in codes], true, mut mask) && marks_of(mask, mut hits)
+    } else { read_stream(b, n).find(word, loose, pools, mut hits) }
+}
+
+/// Marks the lines whose word passes a test. If the test is only that a word begins with something, `start` has that, in
+/// small letters.
+pub fn test_in(b: [u8], n: u64, start: [u8], pools: Vec<Pool>, mut hits: Bits, good: [u8] -> bool from { good }) -> bool {
+    let words = Words {}
+    if b[0] == SHAPE {
+        let parts = parts_in(b, n, mut words)
+        if start.len() > 0 && !is_high(words.bytes) && !is_high(start) { return look_in_shape(b, n, words, parts, start, false, true, pools, mut hits) }
+        if parts.len() == 1 && parts[0].pool > 0 { return test_codes(b, parts[0].at, n, words.at(0), words.at(1), pools[parts[0].pool - 1], mut hits, good) }
+    }
+    if b[0] == POOLED { return test_codes(b, 2, n, [], [], pools[b[1].to_u64()], mut hits, good) }
+    read_stream(b, n).test(pools, mut hits, good)
+}
+
+/// Tests every word of a pool at most once.
+@overflow(wrap)
+priv fn test_codes(b: [u8], at: u64, n: u64, before: [u8], after: [u8], pool: Pool, mut hits: Bits, good: [u8] -> bool from { good }) -> bool {
+    let known: Vec<u8> = Vec.filled(pool.words.len() + 1, 0)
+    let out = std.bytes.Bytes.new()
+    let from = at
+    let codes = read_numbers(b, mut from, n)
+    let any = false
+    for k in 0..n {
+        let code = codes[k]
+        if known[code] == 0 {
+            out.clear()
+            out.push_bytes(before)
+            pool.push_word(code, mut out)
+            out.push_bytes(after)
+            known[code] = if good(out) { 1 } else { 2 }
+        }
+        if known[code] == 1 {
+            hits.set(k)
+            any = true
+        }
+    }
+    any
+}
+
+/// Finds a word among words that only differ in their numbers, by its numbers. With `whole` it is all of the word, or else
+/// only how it begins.
+@overflow(wrap)
+priv fn look_in_shape(b: [u8], n: u64, words: Words, parts: Vec<Packed>, text: [u8], whole: bool, loose: bool, pools: Vec<Pool>, mut hits: Bits) -> bool {
+    let mask: Vec<u8> = Vec.filled(n, 255)
+    let at: u64 = 0
+    // First what can be seen without unpacking anything.
+    let wanted: Vec<Vec<(u64, u64)>> = []
+    for i in 0..parts.len() {
+        let piece = words.at(i)
+        let left = text.len() - at
+        if left <= piece.len() {
+            // It ends before this number, which can be anything then.
+            if whole || !equal(piece[..left], text[at..], loose) { return false }
+            at = text.len()
+            break
+        }
+        if !equal(piece, text[at..at + piece.len()], loose) { return false }
+        at += piece.len()
+        let from = at
+        let x: u64 = 0
+        while at < text.len() && is_digit(text[at]) {
+            if at - from == 19 { return false }
+            x = x * 10 + (text[at] - '0').to_u64()
+            at += 1
+        }
+        let len = at - from
+        if len == 0 { return false }
+        let width = parts[i].width
+        let ranges: Vec<(u64, u64)> = []
+        if whole || at < text.len() {
+            if if width > 0 { len != width } else { len > 1 && text[from] == '0' } { return false }
+            ranges.push((x, x))
+        } else if width > 0 {
+            if len > width { return false }
+            ranges.push((x * POWERS[width - len], x * POWERS[width - len] + (POWERS[width - len] - 1)))
+        } else if text[from] == '0' {
+            if len > 1 { return false }
+            ranges.push((0, 0))
+        } else { for k in 0..=19 - len { ranges.push((x * POWERS[k], x * POWERS[k] + (POWERS[k] - 1))) } }
+        if parts[i].pool > 0 {
+            // The places in the pool of the numbers that fit.
+            let pool = pools[parts[i].pool - 1].words.bytes.view_of()
+            let codes: Vec<(u64, u64)> = []
+            for c in 0..pool.len() / 8 {
+                let y = std.bytes.load_u64_le(pool, c * 8)
+                for (low, high) in ranges { if y >= low && y <= high { codes.push((c + 1, c + 1)) } }
+            }
+            ranges = codes
+        }
+        ranges.retain({ r => can_have(b, parts[i].at, r.0, r.1) })
+        if ranges.len() == 0 { return false }
+        wanted.push(ranges)
+        if at == text.len() && !whole { break }
+    }
+    if wanted.len() == parts.len() && (whole || at < text.len()) {
+        let tail = words.at(parts.len())
+        let left = text.len() - at
+        if left > tail.len() || whole && left != tail.len() || !equal(tail[..left], text[at..], loose) { return false }
+    }
+    for i in 0..wanted.len() { if !keep_some(b, parts[i].at, n, wanted[i], parts[i].pool > 0, mut mask) { return false } }
+    marks_of(mask, mut hits)
+}
+
+/// Whether a list of packed numbers can have one between these two. Of numbers that go in steps, nobody knows.
+@overflow(wrap)
+priv fn can_have(b: [u8], at: u64, low: u64, high: u64) -> bool {
+    if b[at] & 16 != 0 { return true }
+    let base = std.bytes.load_u64_le(b, at + 1)
+    let bits = (b[at] & 15).to_u64() * 8
+    let top = if bits >= 64 { std.u64.MAX } else { std.num.min(base, std.u64.MAX - ((1u64 << bits) - 1)) + ((1u64 << bits) - 1) }
+    high >= base && low <= top
+}
+
+/// Leaves only the lines whose number is in one of these ranges. Returns whether any are left. With `places` the numbers
+/// are places in a pool, which can be many.
+@overflow(wrap)
+priv fn keep_some(b: [u8], at: u64, n: u64, ranges: Vec<(u64, u64)>, places: bool, mut mask: Vec<u8>) -> bool {
+    if ranges.len() == 1 && ranges[0].0 == ranges[0].1 && b[at] & 16 == 0 {
+        // One number: compare its bytes where they stand.
+        let d = ranges[0].0 - std.bytes.load_u64_le(b, at + 1)
+        for k in 0..(b[at] & 15).to_u64() {
+            keep_byte(b[at + 9 + k * n..at + 9 + k * n + n], (d >> (k * 8)).to_u8(), mut mask)
+            if !has_any(mask) { return false }
+        }
+        return has_any(mask)
+    }
+    let from = at
+    let xs = read_numbers(b, mut from, n)
+    if !places || ranges.len() <= 4 {
+        let good: Vec<u8> = Vec.filled(n, 0)
+        for (low, high) in ranges { add_range(xs, low, high - low, mut good) }
+        for i in 0..n { mask[i] = mask[i] & good[i] }
+    } else {
+        let top: u64 = 0
+        for (_, high) in ranges { top = std.num.max(top, high) }
+        let list: Vec<u8> = Vec.filled(top + 1, 0)
+        for (low, high) in ranges { for c in low..=high { list[c] = 255 } }
+        for i in 0..n { mask[i] = mask[i] & (if xs[i] <= top { list[xs[i]] } else { 0 }) }
+    }
+    has_any(mask)
+}
+
+@overflow(wrap)
+priv fn keep_byte(from: [u8], x: u8, mut mask: [u8]) { for i in 0..mask.len() { mask[i] = mask[i] & (if from[i] == x { 255 } else { 0 }) } }
+
+@overflow(wrap)
+priv fn add_range(xs: [u64], low: u64, size: u64, mut good: [u8]) { for i in 0..good.len() { good[i] = good[i] | (if xs[i] - low <= size { 255 } else { 0 }) } }
+
+@overflow(wrap)
+priv fn has_any(mask: [u8]) -> bool {
+    let all: u8 = 0
+    for m in mask { all = all | m }
+    all != 0
+}
+
+@overflow(wrap)
+priv fn marks_of(mask: [u8], mut hits: Bits) -> bool {
+    let any = false
+    for i in 0..mask.len() { if mask[i] != 0 {
+        hits.set(i)
+        any = true
+    } }
+    any
+}
+
+/// Finds each word, and each beginning of each word, and compares with what plain code finds.
 priv fn stream_test(words: [str]) -> (u8, u64) {
     let w = Words {}
     for x in words { w.push(x) }
@@ -721,11 +884,22 @@ priv fn stream_test(words: [str]) -> (u8, u64) {
         s.push_word(i, t.pools, mut back)
         if (back.to_str() ?? "") != words[i] { return (99, i) }
         let hits = Bits.new(words.len())
-        if !s.find(words[i], false, t.pools, mut hits) || !hits.get(i) { return (98, i) }
+        if !find_in(out, words.len(), words[i], false, t.pools, mut hits) || !hits.get(i) { return (98, i) }
         for k in 0..words.len() { if hits.get(k) != (words[k] == words[i]) { return (97, k) } }
+        if i % 9 == 0 { for end in 1..=words[i].len() {
+            let start = std.text.lower(words[i])[..end].clone()
+            let same = Bits.new(words.len())
+            let any = test_in(out, words.len(), start, t.pools, mut same, { x => std.text.lower(std.text.from_utf8_lossy(x)).starts_with(start) })
+            let plain = Bits.new(words.len())
+            let _ = test_in(out, words.len(), [], t.pools, mut plain, { x => std.text.lower(std.text.from_utf8_lossy(x)).starts_with(start) })
+            for k in 0..words.len() { if !any || same.get(k) != std.text.lower(words[k]).starts_with(start) || plain.get(k) != same.get(k) { return (95, i * 100 + end) } }
+        } }
     }
-    let none = Bits.new(words.len())
-    if s.find("5nothing", true, t.pools, mut none) || none.count() > 0 { return (96, 0) }
+    for other in ["5nothing", "0", "00", "9999999999999999999", "10.0.0", "10.0.0.0.0", "1"] {
+        let none = Bits.new(words.len())
+        let any = find_in(out, words.len(), other, true, t.pools, mut none)
+        if any != words.any({ w => w == other }) || any != (none.count() > 0) { return (96, 0) }
+    }
     (s.kind, out.len())
 }
 

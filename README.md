@@ -1,13 +1,92 @@
 # <img align="absmiddle" width="40" alt="" src="web/icon.svg"> Bloodsaw
 
-> A home for your server logs that is one 3 MB program. Written in [Blood](https://blood-lang.org).
+> It saws through logs. A home for the logs of your servers that is one 4 MB program, written in [Blood](https://blood-lang.org).
 
-It takes the lines that your Datadog Agent sends, keeps them in its own files, and finds them again in milliseconds.
+- Keep the Datadog Agent, Filebeat, Fluent Bit or whatever sends your logs now. Only change where it sends them.
+- Find a word in a billion lines before you let go of the key.
+- Search as you do in Datadog.
+- See the ten kinds of lines behind a million of them.
+- Get called when something goes wrong.
+
+> Ask your agent what went wrong last night. [Connect it](docs/ai-agents.md), and it finds:
+
+- "Checkouts failed from 02:31 to 03:13, because release 4.7.0 keeps its connections to the database."
+
+> It's 100% yours.
+
+- One program and one folder, on your own machine. Nothing is sent anywhere else.
+- A full disk or a crash never hurts the app that sends the lines.
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/lines-dark.png"><img src="docs/lines.png" alt="The lines of a made-up company, with errors in red on the teeth of a saw"></picture>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/patterns-dark.png"><img src="docs/patterns.png" alt="Lines that look alike, together, with how often each kind came"></picture>
+
+## Try it
 
 ```bash
 ./bloodsaw demo
 ```
 
-This opens a made-up company in which something goes wrong, to look around in.
+Midnight Grocer, a made-up shop, has a bad night. It takes three seconds to make up 860,000 lines, and the page shows what went wrong. There is no download yet: [build it](docs/build.md) first.
 
-Still being built: more here soon.
+## What it takes
+
+TABLE
+
+## What it costs
+
+COSTS
+
+## Send what you already have
+
+| | What you change |
+| --- | --- |
+| [Datadog Agent](docs/senders.md#datadog-agent) | `logs_dd_url`, `use_http` and `expected_tags_duration` in `datadog.yaml` |
+| [OpenTelemetry](docs/senders.md#opentelemetry) | `logs_endpoint` |
+| [Filebeat, Logstash, and others for Elasticsearch](docs/senders.md#elasticsearch-for-filebeat-fluent-bit-vector-and-logstash) | `hosts` |
+| [Promtail, Alloy, and others for Loki](docs/senders.md#loki-for-promtail-alloy-fluent-bit-and-vector) | `url` |
+| [Docker, and others for Splunk](docs/senders.md#splunk-hec-for-docker-vector-and-fluent-bit) | `splunk-url` |
+| [Syslog](docs/senders.md#syslog) | The address |
+| [Files](docs/senders.md#files-and-anything-else) | Nothing: `--follow app.log` |
+
+We tested each of these with the program itself, and not with requests that we made up.
+
+## What it has, and what Datadog has
+
+| | Bloodsaw | Datadog Logs |
+| --- | --- | --- |
+| Search language | 🩸&nbsp;The same, and `pattern:` | Also calculated fields |
+| Lines as they come in, and a chart over time | 🩸&nbsp;Supported | Yes |
+| Filters with counts | 🩸&nbsp;Supported | Yes |
+| Lines that look alike, together | 🩸&nbsp;Supported | Yes |
+| Alerts that call a webhook | 🩸&nbsp;Supported | Yes, and also for what is unusual or missing |
+| Tools for agents (MCP) | 🩸&nbsp;Supported | Yes |
+| API to search and count | 🩸&nbsp;The same addresses | Yes |
+| Every line can be searched | 🩸&nbsp;Always | Only the ones that you pay an index for |
+| Rules of your own to cut lines into fields | No. It knows JSON, logfmt and the access logs of nginx and Apache | Yes, with a library of them |
+| Hiding secrets in lines | No | Yes |
+| Dashboards, metrics and traces beside the logs | No | Yes |
+| More people, with roles | No. There is one key | Yes |
+| More than one machine | No | Yes |
+
+[All that a search can do](docs/search.md)
+
+## Others
+
+OTHERS
+
+## Docs
+
+- [Send your lines](docs/senders.md)
+- [Search](docs/search.md)
+- [Alerts](docs/alerts.md)
+- [Connect an AI agent](docs/ai-agents.md)
+- [Run Bloodsaw on a server](docs/server.md)
+- [Use the API](docs/api.md)
+- [See how Bloodsaw works](docs/how-it-works.md)
+- [Build Bloodsaw yourself](docs/build.md)
+- [How we measured](bench/README.md)
+
+## License
+
+[MIT](LICENSE). What others made is in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md). Bloodsaw isn't made by Datadog.

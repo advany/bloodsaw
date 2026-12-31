@@ -200,11 +200,18 @@ priv fn take(req: http.Request, kind: u8, path: str) -> http.Response needs { St
     if req.method() == .Options { return http.Response.empty(200) }
     let want = Desk.read().send_key
     if want.len() > 0 && !std.crypto.ct_eq(sent_key(req, path), want) { return refused(kind, Refused { status: 403, why: "This key isn't the one that Bloodsaw takes lines with. It is on the page Set up" }) }
+    // Without a key, any website that somebody here visits could write lines. Browsers say when that happens.
+    if want.len() == 0 && (req.header("sec-fetch-site") ?? "") == "cross-site" { return refused(kind, Refused { status: 403, why: "This request comes from another website" }) }
     let .Some(packed) = packing(req) else { return refused(kind, Refused { status: 415, why: "Bloodsaw unpacks gzip, zstd, snappy and deflate, and not ${req.header("content-encoding") ?? ""}" }) }
     // Loki's Protobuf is always packed with snappy, and doesn't say so.
     if kind == KIND_LOKI && packed == PACKED_NONE { packed = PACKED_SNAPPY }
     let t0 = std.perf.now_ns()
     let d = Delivery { kind, packed, now: std.time.wall_ns(), extra: std.text.from_utf8_lossy(req.query()) }
+    if kind == KIND_BULK {
+        // `/elastic/my-index/_bulk`
+        let index = path.replace("/elastic/", "/").replace("/_bulk", "").replace("/", "")
+        if index.len() > 0 { d.extra.push("&_index=$index") }
+    }
     match try Store.add(req.body_bytes(), d) {
         .Err(e) => refused(kind, e)
         .Ok(_) => match kind {

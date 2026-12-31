@@ -442,9 +442,8 @@ pub fn open_block(info: BlockInfo) -> Table needs { Source } fails { Damaged } {
     t
 }
 
-/// The bytes of one place in the block.
-priv fn Opened.fetch(mut o: Opened, p: Place) -> Vec<u8> needs { Source } fails { Damaged } {
-    if p.len == 0 { return [] }
+/// Makes sure that the bytes of a place are unpacked. `bytes_at` has them, until another place is opened.
+pub fn Opened.open_at(mut o: Opened, p: Place) needs { Source } fails { Damaged } {
     let i = p.frame.to_u64()
     if o.open_is != i + 1 {
         if i >= o.frames.len() { fail Damaged { what: "A block names a part that isn't there." } }
@@ -454,8 +453,16 @@ priv fn Opened.fetch(mut o: Opened, p: Place) -> Vec<u8> needs { Source } fails 
         if !open_frame(o.buffer, f, mut o.zstd, mut o.open) { fail Damaged { what: "A part of a block is damaged." } }
         o.open_is = i + 1
     }
+    if p.at.to_u64() + p.len.to_u64() > o.open.len() { fail Damaged { what: "A block names a part that isn't there." } }
+}
+
+pub fn Opened.bytes_at(o: Opened, p: Place) -> [u8] from { o } { o.open.view_range(p.at.to_u64(), p.at.to_u64() + p.len.to_u64()) }
+
+/// The bytes of one place in the block, to keep.
+priv fn Opened.fetch(mut o: Opened, p: Place) -> Vec<u8> needs { Source } fails { Damaged } {
+    if p.len == 0 { return [] }
+    o.open_at(p)?
     let from = p.at.to_u64()
-    if from + p.len.to_u64() > o.open.len() { fail Damaged { what: "A block names a part that isn't there." } }
     // A whole frame can be handed over.
     if from == 0 && p.len.to_u64() == o.open.len() {
         o.open_is = 0
@@ -548,6 +555,28 @@ pub fn Table.need_stream(mut t: Table, col: u64, code: u64, stream: u64) needs {
     if t.cols[col].streams[stream].n > 0 { return }
     let b = t.opened.fetch(t.cols[col].places[stream])?
     t.cols[col].streams[stream] = read_stream(b, t.cols[col].counts[code - 1].to_u64())
+}
+
+/// Marks the lines of a pattern that have a word in one of its holes, or a word that passes a test. Without lines there is
+/// no stream, so this is only for blocks. The stream isn't unpacked for it, because most don't have the word.
+pub fn Table.find_in_stream(mut t: Table, col: u64, code: u64, stream: u64, word: [u8], loose: bool, mut hits: Bits) -> bool needs { Source } fails { Damaged } {
+    let lines = t.cols[col].counts[code - 1].to_u64()
+    t.open_stream(col, stream, lines)?
+    find_in(t.opened.bytes_at(t.cols[col].places[stream]), lines, word, loose, t.opened.pools, mut hits)
+}
+
+pub fn Table.test_in_stream(mut t: Table, col: u64, code: u64, stream: u64, start: [u8], mut hits: Bits, good: [u8] -> bool from { good }) -> bool needs { Source } fails { Damaged } {
+    let lines = t.cols[col].counts[code - 1].to_u64()
+    t.open_stream(col, stream, lines)?
+    test_in(t.opened.bytes_at(t.cols[col].places[stream]), lines, start, t.opened.pools, mut hits, good)
+}
+
+priv fn Table.open_stream(mut t: Table, col: u64, stream: u64, lines: u64) needs { Source } fails { Damaged } {
+    let place = t.cols[col].places[stream]
+    t.opened.open_at(place)?
+    if t.opened.has_pools || !needs_pools(t.opened.bytes_at(place), lines) { return }
+    t.need_pools()?
+    t.opened.open_at(place)?
 }
 
 /// Makes sure that it is known which word of a stream belongs to which line, and where the words of other lines are.
@@ -710,6 +739,42 @@ test "a block gives back every line, in the order of time" {
         assert wrong == 0
         let s = b.look_up("status") ?? 99
         assert b.cols[s].counts == [140, 6_860] && b.look_up("nothing").is_none()
+    }
+}
+
+/// Values with and without numbers, mixed in four ways.
+priv fn mixed_value(way: u64, i: u64) -> str {
+    match way {
+        // Every pattern with a number has many lines, and there are lines without any number.
+        0 => if i % 10 == 3 { "did:plc:onlyletters" } else { "did:plc:k${i * 7}q" }
+        1 => if i % 10 == 3 { "did:plc:${["a", "b", "c"][i % 3]}zzz" } else { "x$i" }
+        // Some patterns have only a few lines.
+        2 => if i % 1000 == 3 { "rare $i and ${i * 3}" } else if i % 2 == 0 { "none" } else { "n $i" }
+        _ => if i == 77 { "one 5" } else if i % 5 == 0 { "" } else { "${std.hash.mix64(i)}" }
+    }
+}
+
+test "values with and without numbers in one column" {
+    for way in 0..4u64 {
+        let t = Table.new()
+        for i in 0..6_000u64 {
+            t.begin(1_700_000_000_000_000_000 + i.to_i64())
+            let c = t.column(COL_STATUS, "@x")
+            t.put(c, TAG_STR, mixed_value(way, i))
+        }
+        let (bytes, info) = encode_block(t, 0, 1, mut BlockTools {})
+        provide { Source.Memory(bytes) } {
+            let b = open_block(info)?
+            let i = b.look_up("@x") ?? 99
+            assert b.cols[i].split
+            let s = std.bytes.Bytes.new()
+            for row in 0..6_000u64 {
+                s.clear()
+                b.need_value(i, row)?
+                let _ = b.write(i, row, mut s)
+                assert (s.to_str() ?? "") == mixed_value(way, row)
+            }
+        }
     }
 }
 

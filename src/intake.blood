@@ -60,7 +60,7 @@ pub fn read_delivery(mut t: Table, body: [u8], d: Delivery) fails { Refused } {
             KIND_DATADOG => read_datadog(mut t, mut line, b, d.extra)?
             KIND_OTLP_JSON => read_otlp_json(mut t, mut line, b)?
             KIND_OTLP => read_otlp(mut t, mut line, b)?
-            KIND_BULK => read_bulk(mut t, mut line, b)?
+            KIND_BULK => read_bulk(mut t, mut line, b, param(d.extra, "_index"))?
             KIND_LOKI_JSON => read_loki_json(mut t, mut line, b)?
             KIND_LOKI => read_loki(mut t, mut line, b)?
             KIND_SPLUNK => read_splunk(mut t, mut line, b, d.extra)?
@@ -599,13 +599,16 @@ priv fn is_json_object(b: [u8]) -> bool {
     s.len() > 1 && s[0] == '{' && is_json(s)
 }
 
-priv fn read_bulk(mut t: Table, mut line: Draft, b: [u8]) fails { std.json.Bad, Refused } {
+/// `named` is the index in the address. An item can name another one.
+priv fn read_bulk(mut t: Table, mut line: Draft, b: [u8], named: str) fails { std.json.Bad, Refused } {
     let at: u64 = 0
     while next_bulk(b, mut at)? is .Some(item) {
         if item.why.len() > 0 { continue }
         begin(mut t, mut line)?
         let p = std.json.Pull.new(b[item.from..item.to])
         line.object(mut t, mut p, 0)?
+        let index = if item.index.len() > 0 { item.index } else { named }
+        if index.len() > 0 { line.field(mut t, "elastic.index", TAG_STR, index) }
         line.finish(mut t)
     }
 }
@@ -934,7 +937,7 @@ test "OpenTelemetry's Protobuf, and Loki's" {
 
 test "Elasticsearch, Splunk and syslog" {
     let bulk = "{\"create\":{\"_index\":\"logs\"}}\n{\"@timestamp\":\"2026-12-31T09:00:00Z\",\"message\":\"hi\",\"log\":{\"level\":\"warn\"},\"host\":{\"name\":\"h\"}}\n{\"delete\":{\"_id\":\"1\"}}\n{\"index\":{}}\n{\"message\":\"two\"}\n"
-    assert lines_from(KIND_BULK, bulk, "") == ["@log.level=warn host=h message=hi status=warn", "message=two status=info"]
+    assert lines_from(KIND_BULK, bulk, "_index=web") == ["@elastic.index=logs @log.level=warn host=h message=hi status=warn", "@elastic.index=web message=two status=info"]
     assert lines_from(KIND_BULK, "{\"message\":\n", "")[0].starts_with("400")
     assert lines_from(KIND_SPLUNK, "{\"time\":1798711000.5,\"host\":\"h\",\"sourcetype\":\"st\",\"event\":\"text\",\"fields\":{\"a\":\"b\"}}{\"event\":{\"message\":\"m\",\"n\":1}}", "") == ["@a=b host=h message=text source=st status=info", "@n=1# message=m status=info"]
     assert lines_from(KIND_SPLUNK, "{\"event\":{\"line\":{\"level\":\"warn\",\"msg\":\"x\"},\"tag\":\"box\"}}", "") == ["@level=warn @tag=box message=x status=warn"]

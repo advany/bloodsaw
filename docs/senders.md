@@ -1,0 +1,92 @@
+# Send your lines
+
+Everything here was tested with the program itself, not with requests that we made up: [`senders.py`](../bench/senders.py) starts each of them in Docker, lets it send 200 lines, and looks whether each line is there once, with its service, host and other fields.
+
+`http://logs:7700` below is your Bloodsaw. If it asks for a [key to send](server.md#the-two-keys), the page **Set up** shows the same settings with your address and your key filled in.
+
+## Datadog Agent
+
+Change these settings in `datadog.yaml`, and nothing else:
+
+```yaml
+logs_config:
+  logs_dd_url: http://logs:7700
+  use_http: true
+  expected_tags_duration: 87600h
+```
+
+The last one makes the Agent send its own tags with every line. Datadog knows them already, and Bloodsaw doesn't. The Agent needs an `api_key` to start. If Bloodsaw has a key to send, it is that one. To send to both at once, use [`additional_endpoints`](https://docs.datadoghq.com/agent/configuration/dual-shipping/).
+
+Metrics and traces still go to Datadog. Bloodsaw only takes logs.
+
+## OpenTelemetry
+
+```yaml
+exporters:
+  otlphttp:
+    logs_endpoint: http://logs:7700/v1/logs
+```
+
+Protobuf and JSON, with gzip, zstd or nothing. SDKs that send logs by themselves use `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://logs:7700/v1/logs` with `http/protobuf`. gRPC isn't there: use the Collector in between.
+
+## Elasticsearch, for Filebeat, Fluent Bit, Vector and Logstash
+
+Bloodsaw answers as Elasticsearch does, so choose the output for Elasticsearch. For Filebeat:
+
+```yaml
+output.elasticsearch:
+  hosts: ["http://logs:7700/elastic"]
+setup.ilm.enabled: false
+setup.template.enabled: false
+```
+
+Only `create` and `index` in `_bulk` do something. `update` and `delete` are refused, because a line doesn't change any more. The name of the index is in `@elastic.index`.
+
+## Loki, for Promtail, Alloy, Fluent Bit and Vector
+
+```yaml
+clients:
+  - url: http://logs:7700/loki/api/v1/push
+```
+
+Labels become tags: `app:web`. The labels `service` and `service_name` become the service, and `host`, `hostname` and `node_name` the host.
+
+## Splunk HEC, for Docker, Vector and Fluent Bit
+
+`http://logs:7700/services/collector`, `/services/collector/event` and `/services/collector/raw`. For every container on a machine, in `/etc/docker/daemon.json`:
+
+```json
+{
+  "log-driver": "splunk",
+  "log-opts": { "splunk-url": "http://logs:7700", "splunk-token": "send_…", "splunk-format": "json", "tag": "{{.Name}}" }
+}
+```
+
+## Syslog
+
+Start Bloodsaw with `--syslog 514`. It takes RFC 5424 and RFC 3164, over UDP and TCP, with or without the length in front. The program becomes the service.
+
+```
+*.* @@logs:514
+```
+
+There is no key in syslog, and no TLS here. Keep this port inside your own network. Lines over UDP can get lost on the way, and nobody notices.
+
+## Files and anything else
+
+```bash
+bloodsaw --follow /var/log/nginx/access.log --source nginx            # new lines of a file, also when it is rotated
+bloodsaw import old.log --service web --host web-1                    # a whole file
+curl --data-binary @app.log "http://logs:7700/lines?service=web"      # a request with lines
+```
+
+A line can be text or JSON. In the address of `/lines` you can give `service`, `hostname`, `ddsource`, `ddtags` and `time_field`.
+
+## What becomes of a line
+
+- **JSON** becomes fields: `{"http":{"status_code":500}}` is `@http.status_code:500`. This also happens when the JSON is inside the message, as most programs in containers write it.
+- **Access logs** of nginx and Apache and **logfmt** (`level=info msg="paid"`) become fields too. Other text stays as it is. There are no rules of your own to cut lines into fields.
+- **The time** is the one in the line, if there is one, or else the one that the sender gives. Lines in a file without a time, such as those of a stack trace, get the time of the line before.
+- **The status** is the level in the line: `ERROR`, `[warn]`, `"level":50`. `emergency`, `alert`, `critical`, `error`, `warn`, `notice`, `info`, `debug` and `ok`, as in Datadog. A line that says nothing is `info`.
+
+A request can have 60,000 lines and 64 MB, or 200 MB after unpacking gzip, zstd, snappy or deflate. One that Bloodsaw can't read is refused as a whole, with the reason. It never takes half of one.

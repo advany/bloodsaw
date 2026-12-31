@@ -19,6 +19,8 @@ pub struct Question {
     /// Lines that look alike, together. With a step also how many there were in each step of time.
     pub patterns: bool = false
     pub step: i64 = 0
+    /// Patterns also say how many of their lines are from before this time, to compare two times.
+    pub turn: i64 = std.i64.MIN
 }
 
 /// Lines in groups: by fields, by steps of time, or both.
@@ -54,6 +56,8 @@ pub struct Pattern {
     pub first: i64
     pub last: i64
     pub sample: str
+    /// How many of them came before the time that the question compares with.
+    pub before: u64 = 0
     /// How many lines there are of each status.
     pub status: Vec<(str, u64)>
     /// How many lines there were in each step of time.
@@ -133,7 +137,7 @@ priv struct PatternState {
     silent: u64 = 0
 }
 
-priv struct PatternTally { count: u64 = 0, first: i64 = std.i64.MAX, last: i64 = std.i64.MIN, sample: str = "", status: Map<str, u64> = Map.new(), steps: Map<i64, u64> = Map.new() }
+priv struct PatternTally { count: u64 = 0, before: u64 = 0, first: i64 = std.i64.MAX, last: i64 = std.i64.MIN, sample: str = "", status: Map<str, u64> = Map.new(), steps: Map<i64, u64> = Map.new() }
 
 /// What has been found so far.
 pub struct State {
@@ -197,10 +201,43 @@ priv fn one_step(t: Table, step: i64) -> Option<i64> {
     if a == step_of(t.opened.info.max_ts, step) { .Some(a) } else { .None }
 }
 
-/// Counts that need no look at single lines: everything together, or a field of which the directory has all counts.
+/// Counts that need no look at single lines: everything together, or a field of which the directory has all counts. The
+/// lines of a block are in the order of time, so every step of time is a row of them.
+@overflow(wrap)
 priv fn Question.quick_cut(_q: Question, c: Cut, mut t: Table, rows: Rows, count: u64, mut s: CutState) -> bool needs { Source } fails { Damaged, NoAnswer } {
     if c.measures.len() > 0 || c.by.len() > 1 { return false }
-    let .Some(at) = one_step(t, c.step) else { return false }
+    let .Some(at) = one_step(t, c.step) else {
+        if t.n == 0 { return false }
+        let col = NO_COLUMN
+        if c.by.len() == 1 {
+            let .Some(i) = t.look_up(c.by[0]) else { return true }
+            if t.cols[i].split { return false }
+            t.need_dict(i)?
+            t.need_codes(i)?
+            col = i
+        }
+        t.need_ts()?
+        let bits = if rows is .Some(b) { b.clone() } else { Bits { words: [], n: 0 } }
+        let all = rows is .All
+        let counts: Vec<u64> = Vec.filled(if col == NO_COLUMN { 0 } else { t.cols[col].dict.len() + 1 }, 0)
+        let from: u64 = 0
+        while from < t.n {
+            let step = step_of(t.ts[from], c.step)
+            let to = t.first_at((step + 1) * c.step)
+            let n = if all { to - from } else { bits.count_between(from, to) }
+            if n > 0 && col == NO_COLUMN {
+                let none: Vec<(u8, str)> = []
+                s.count(step, none, n)?
+            } else if n > 0 {
+                let codes = t.cols[col].codes.view_of()[std.num.min(from, t.cols[col].codes.len())..std.num.min(to, t.cols[col].codes.len())]
+                std.slice.fill(mut counts, 0)
+                if all { count_into(codes, mut counts) } else { for i in 0..codes.len() { if bits.get(from + i) { counts[codes[i].to_u64()] = counts[codes[i].to_u64()] + 1 } } }
+                for code in 1..counts.len() { if counts[code] > 0 { s.count_entry(step, t.cols[col].dict.entry(code), counts[code])? } }
+            }
+            from = to
+        }
+        return true
+    }
     if c.by.len() == 0 {
         let none: Vec<(u8, str)> = []
         s.count(at, none, count)?
@@ -215,6 +252,9 @@ priv fn Question.quick_cut(_q: Question, c: Cut, mut t: Table, rows: Rows, count
     }
     true
 }
+
+@overflow(wrap)
+priv fn count_into(codes: [u16], mut counts: [u64]) { for c in codes { counts[c.to_u64()] = counts[c.to_u64()] + 1 } }
 
 /// The group with this step and these values.
 priv fn CutState.group(mut s: CutState, at: i64, keys: Vec<(u8, str)>) -> u64 fails { NoAnswer } {
@@ -612,6 +652,8 @@ priv fn Question.gather_patterns(q: Question, mut t: Table, sel: Vec<u32>, mut s
         if count[code] == 0 || t.ts[row] >= t.ts[last[code].to_u64()] { last[code] = r }
         count[code] += 1
     }
+    let early: Vec<u64> = Vec.filled(n + 1, 0)
+    if t.ts.any({ ts => ts < q.turn }) { for r in sel { if t.ts[r.to_u64()] < q.turn { early[if r < t.cols[col].codes.len() { t.cols[col].codes[r.to_u64()].to_u64() } else { 0 }] += 1 } } }
     s.silent += count[0]
     // The place of each pattern among those of all blocks.
     let place: Vec<u64> = Vec.filled(n + 1, NO_COLUMN)
@@ -629,6 +671,7 @@ priv fn Question.gather_patterns(q: Question, mut t: Table, sel: Vec<u32>, mut s
         }
         place[code] = i - 1
         s.all[i - 1].count += count[code]
+        s.all[i - 1].before += early[code]
         s.all[i - 1].first = std.num.min(s.all[i - 1].first, t.ts[first[code].to_u64()])
         if t.ts[last[code].to_u64()] >= s.all[i - 1].last {
             s.all[i - 1].last = t.ts[last[code].to_u64()]
@@ -686,6 +729,7 @@ priv fn PatternState.absorb(mut s: PatternState, other: PatternState) {
 
 priv fn PatternTally.absorb(mut a: PatternTally, b: PatternTally) {
     a.count += b.count
+    a.before += b.before
     a.first = std.num.min(a.first, b.first)
     if b.last > a.last {
         a.last = b.last
@@ -910,7 +954,7 @@ priv fn join_patterns(s: PatternState, step: i64) -> Vec<Pattern> {
         status.sort_by { a, b => b.1.cmp(a.1).then(a.0.cmp(b.0)) }
         let steps = tallies[i].steps.entries()
         steps.sort_by { a, b => a.0.cmp(b.0) }
-        out.push(Pattern { text: texts[i].clone(), count: tallies[i].count, first: tallies[i].first, last: tallies[i].last, sample: tallies[i].sample.clone(), status, steps: [(at * step, n) for (at, n) in steps] })
+        out.push(Pattern { text: texts[i].clone(), count: tallies[i].count, first: tallies[i].first, last: tallies[i].last, sample: tallies[i].sample.clone(), before: tallies[i].before, status, steps: [(at * step, n) for (at, n) in steps] })
     }
     out.sort_by { a, b => b.count.cmp(a.count).then(a.first.cmp(b.first)) }
     out

@@ -152,12 +152,23 @@ priv fn Piece.fits(p: Piece, word: [u8]) -> bool {
     match p {
         .Word(w) => word_is(word, w)
         .Like(b) => {
-            let low: Vec<u8> = []
-            lower_into(word, mut low)
-            fits(low, b)
+            for c in word { if c >= 128 || c >= 'A' && c <= 'Z' {
+                let low: Vec<u8> = []
+                lower_into(word, mut low)
+                return fits(low, b)
+            } }
+            fits(word, b)
         }
         .Gap => true
     }
+}
+
+/// What a word has to begin with to fit, if that is all that counts: `time*`.
+priv fn Piece.start(p: Piece) -> Vec<u8> {
+    let .Like(b) = p else { return [] }
+    if b.len() < 2 || b[b.len() - 1] != STAR { return [] }
+    for c in b[..b.len() - 1] { if c >= 128 { return [] } }
+    b[..b.len() - 1].to_vec()
 }
 
 /// Whether the words follow each other in a text.
@@ -507,10 +518,8 @@ priv fn Table.select_whole(mut t: Table, col: u64, loose: bool, s: str, must: Te
             let len = read_len(vars, mut at)
             let word = vars.view_range(at, at + len)
             at += len
-            t.need_stream(col, code, first + h)?
-            if t.cols[col].streams[first + h].needs_pool() { t.need_pools()? }
             let hits = Bits.new(lines)
-            if !t.cols[col].streams[first + h].find(word, loose, t.opened.pools, mut hits) {
+            if !t.find_in_stream(col, code, first + h, word, loose, mut hits)? {
                 any = false
                 break
             }
@@ -766,13 +775,11 @@ priv fn Table.try_ways(mut t: Table, col: u64, code: u64, spots: Vec<Spot>, ways
         let good = true
         for (i, k) in way {
             let s = spots[i]
-            t.need_stream(col, code, first + s.hole)?
-            if t.cols[col].streams[first + s.hole].needs_pool() { t.need_pools()? }
             let hits = Bits.new(lines)
             let there = if s.part > 0 {
                 let (a, b) = UUID_PARTS[s.part - 1]
-                t.cols[col].streams[first + s.hole].test(t.opened.pools, mut hits, { x => x.len() == 36 && seq[k].fits(x[a..b]) })
-            } else if seq[k] is .Word(w) { t.cols[col].streams[first + s.hole].find(w, true, t.opened.pools, mut hits) } else { t.cols[col].streams[first + s.hole].test(t.opened.pools, mut hits, { x => seq[k].fits(x) }) }
+                t.test_in_stream(col, code, first + s.hole, [], mut hits, { x => x.len() == 36 && seq[k].fits(x[a..b]) })?
+            } else if seq[k] is .Word(w) { t.find_in_stream(col, code, first + s.hole, w, true, mut hits)? } else { t.test_in_stream(col, code, first + s.hole, seq[k].start(), mut hits, { x => seq[k].fits(x) })? }
             if !there {
                 good = false
                 break

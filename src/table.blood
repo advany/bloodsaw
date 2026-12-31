@@ -169,7 +169,8 @@ priv fn Column.split_up(mut c: Column) {
 pub fn Column.write(c: Column, row: u64, mut out: std.bytes.Bytes) -> u8 {
     if row >= c.codes.len() || c.codes[row] == 0 { return 0 }
     let entry = c.dict.entry(c.codes[row].to_u64())
-    if c.split { join(entry[1..], c.vars.view_range(c.vars_at[row].to_u64(), c.vars.len()), mut out) } else { out.push_bytes(entry[1..]) }
+    // In a block there are no places if no line needs one.
+    if c.split && c.vars_at.len() > 0 { join(entry[1..], c.vars.view_range(c.vars_at[row].to_u64(), c.vars.len()), mut out) } else { out.push_bytes(entry[1..]) }
     entry[0]
 }
 

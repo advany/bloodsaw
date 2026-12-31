@@ -218,6 +218,15 @@ def start(*options):
         try: urllib.request.urlopen(f'http://127.0.0.1:{port}/health'); return
         except OSError: time.sleep(.05)
 
+def read_all():
+    """Every line with every field, as `bloodsaw find` writes them, next to what Python makes of the raw line."""
+    plain = lambda v: json.dumps(v, sort_keys=True, ensure_ascii=False) if not isinstance(v, str) else v
+    out = subprocess.run([bin, 'find', '', '--from', 'all', '--to', 'now+1d', '--lines', '10000000', '--json', '--data', work + '/' + way.split()[0]], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout.decode().splitlines()
+    got = [(o['ts'][:23], sorted((k, plain(v)) for k, v in o['fields'])) for o in map(json.loads, out)]
+    want = [(iso(lines[i].ts)[:23], sorted((k, plain(v)) for k, v in lines[i].f.items())) for i in reversed(order)]
+    if way != 'imported': got.sort(); want.sort()
+    check('every field of every line', got, want)
+
 exact = lambda xs, p: (lambda s, at: s[int(at)] + (s[min(int(at) + 1, len(s) - 1)] - s[int(at)]) * (at - int(at)))(sorted(xs), p * (len(xs) - 1))
 def ask_all():
     for q, _ in questions:
@@ -257,7 +266,7 @@ def ask_all():
 try:
     way = 'imported'
     for n in files: subprocess.run([bin, 'import', f'{work}/{n}', *(['--time-field', 'time_us'] if n == 'bluesky.json' else []), '--data', work + '/imported'], check=True, stderr=subprocess.DEVNULL)
-    start(); ask_all(); server.send_signal(signal.SIGTERM); server.wait()
+    read_all(); start(); ask_all(); server.send_signal(signal.SIGTERM); server.wait()
     way = 'sent'; start(); parts, at = [], 0
     for n, raw in files.items():
         # A line without a time takes that of the line before it, so every part starts with one that has a time.
@@ -269,7 +278,7 @@ try:
         at += len(raw)
     with concurrent.futures.ThreadPoolExecutor(8) as crew: list(crew.map(lambda p: post(*p), parts))
     ask_all()
-    server.kill(); server.wait(); way = 'sent and killed'; start(); ask_all()
+    read_all(); server.kill(); server.wait(); way = 'sent and killed'; start(); ask_all(); server.send_signal(signal.SIGTERM); server.wait(); read_all()
     print(f'{len(lines):,} lines, {asked} questions, {len(wrong)} wrong. Python needed {took:.0f} s for its answers.')
 finally: server.kill(); server.wait(); shutil.rmtree(work)
 sys.exit(bool(wrong))
