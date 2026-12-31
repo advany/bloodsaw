@@ -146,7 +146,7 @@ pub fn Draft.tag(mut d: Draft, mut t: Table, key: [u8], value: [u8]) {
         t.put(col, TAG_STR, value)
         return
     }
-    if col != NO_COLUMN || std.bytes.eq(name, "status") || std.bytes.eq(name, "message") || std.bytes.eq(name, "trace_id") || std.bytes.eq(name, "span_id") || name[0] == '@' {
+    if col != NO_COLUMN || std.bytes.eq(name, "status") || std.bytes.eq(name, "message") || std.bytes.eq(name, "trace_id") || std.bytes.eq(name, "span_id") || name.len() == 0 || name[0] == '@' {
         let whole = name.to_vec()
         whole.push(':')
         whole.push_bytes(value)
@@ -455,7 +455,7 @@ priv fn Draft.access_line(mut d: Draft, mut t: Table, s: [u8]) -> bool {
     d.field(mut t, "http.status_code", TAG_NUM, code)
     let at = end + 6
     let size_end = std.bytes.find_byte(s, std.num.min(at, s.len()), s.len(), ' ')
-    if at < size_end && s[at] >= '1' && s[at] <= '9' { d.field(mut t, "network.bytes_written", TAG_NUM, s[at..size_end]) }
+    if at < size_end && s[at] >= '1' && is_number(s[at..size_end]) { d.field(mut t, "network.bytes_written", TAG_NUM, s[at..size_end]) }
     if size_end + 2 < s.len() && s[size_end + 1] == '"' {
         let z = quote_end(s, size_end + 2)
         if z > size_end + 2 && s[size_end + 2] != '-' { d.field(mut t, "http.referer", TAG_STR, s[size_end + 2..z]) }
@@ -549,6 +549,27 @@ pub fn is_number(s: [u8]) -> bool {
         if i == from { return false }
     }
     i == s.len()
+}
+
+/// The same, also with an exponent: `1.5e+300`.
+@overflow(wrap)
+pub fn is_any_number(s: [u8]) -> bool {
+    let e: u64 = 0
+    while e < s.len() && s[e] | 32 != 'e' { e += 1 }
+    if !is_number(s[..e]) { return false }
+    if e == s.len() { return true }
+    let i = e + 1
+    if i < s.len() && (s[i] == '+' || s[i] == '-') { i += 1 }
+    if i == s.len() { return false }
+    for c in s[i..] { if c < '0' || c > '9' { return false } }
+    true
+}
+
+/// A field that should be a number. Some programs write numbers as text, and then it can be anything.
+pub fn Draft.number_field(mut d: Draft, mut t: Table, name: [u8], raw: [u8]) {
+    let s = std.bytes.trim_ascii(raw)
+    if s.len() > 1 && s[0] == '"' { s = s[1..s.len() - 1] }
+    d.field(mut t, name, if is_any_number(s) { TAG_NUM } else { TAG_STR }, s)
 }
 
 priv fn make(text: str) -> Table {

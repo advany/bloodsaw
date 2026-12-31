@@ -27,7 +27,7 @@ pub fn cut_messages(b: [u8], mut out: Vec<u8>) -> u64 {
             i += 1
         }
         if i > at && i == b.len() && i - at < 7 { return at }
-        if i > at && b[i] == ' ' {
+        if i > at && i < b.len() && b[i] == ' ' {
             if i + 1 == b.len() { return at }
             if b[i + 1] == '<' {
                 if i + 1 + n > b.len() {
@@ -244,6 +244,7 @@ test "messages of syslog, with and without their length" {
     assert cut_all("5 <1>a\n4 <2>b") == (["<1>a", "<2>b"], 13)
     assert cut_all("9 <1>a").1 == 0 && cut_all("9").1 == 0 && cut_all("9 ").1 == 0
     assert cut_all("12 monkeys\n2026-12-31 x\n") == (["12 monkeys", "2026-12-31 x"], 24)
+    for early in ["1234567", "12345678", "1234567 ", "2 <", " ", ""] { assert cut_all(early).0.len() == 0 }
 }
 
 test "a file is followed over a restart and a rotation" {

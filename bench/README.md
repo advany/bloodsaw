@@ -1,29 +1,88 @@
 # How we measured
 
-On 31 December 2026, on one machine: an Apple M1 Max with 10 cores and 64 GB of memory. Every system got the same lines over HTTP, from eight connections with 5,000 lines in a request, in the format that it likes best. Bloodsaw and VictoriaLogs got exactly the same bytes. [`rivals.py`](rivals.py) does all of it.
+On 31 December 2026, on one machine: an Apple M1 Max with 10 cores and 64 GB of memory. Every system got the same lines over HTTP, from eight connections with 5,000 lines in each request, in the format that it likes best. Bloodsaw and VictoriaLogs got exactly the same bytes. [`rivals.py`](rivals.py) does all of it.
 
-Others were at work on the machine too. While we measured, the others were quiet, but not silent. That only ever makes things slower, so taking lines in is the best of three runs for Bloodsaw and VictoriaLogs, and one run for the other two. An answer is the middle one of ten.
+Other projects were at work on this machine too. They were quiet while we measured, but never silent. That only makes things slower, so for taking lines in, the best of three runs counts for Bloodsaw and VictoriaLogs. Elasticsearch and Loki had one run. An answer is the middle one of ten.
 
 ## Plain logs
 
-HDFS_v1 from [Loghub](https://github.com/logpai/loghub): 11,175,629 lines of a Hadoop file system, 1.57 GB. Each line went in as it is, with its time, and with its level and its logger as fields.
+HDFS_v1 from [Loghub](https://github.com/logpai/loghub): 11,175,629 lines of a Hadoop file system, 1.57 GB. Each line went in as it is, with its time, its level and its logger beside it.
 
 | | Bloodsaw | VictoriaLogs 1.57.0 | Elasticsearch 9.6.0 | Loki 3.7.11 |
 |---|---:|---:|---:|---:|
-HDFS
+| Lines a second, until they can be found | **3,420,000** | 2,320,000 | 220,000 | 620,000 |
+| Seconds of one core for a million lines | **1.1** | 2.7 | 19.2 | 11.8 |
+| On disk | **72 MB** | 181 MB | 397 MB | 271 MB |
+| Bytes for a line | **6.5** | 16.2 | 35.5 | 24.3 |
+| Memory when nothing happens | **8 MB** | 17 MB | 4.8 GB | 1.1 GB |
+| Most memory while taking lines | **245 MB** | 1.0 GB | 4.9 GB | 3.4 GB |
+| Most memory while answering | **50 MB** | 700 MB | 5.0 GB | 2.8 GB |
+| Ready after a start | **0.1 s** | 0.1 s | 17.7 s | 22.9 s |
+| The newest 50 lines | **1.7 ms** | 19 ms | 7.3 ms | 32 ms |
+| How many lines have a common word, such as `exception` | **1.0 ms** | 75 ms | 2.4 ms | 1,765 ms |
+| The newest 50 lines with an id, such as `blk_-1608999687919862906` | **3.2 ms** | 5.0 ms | 9.2 ms | 1,628 ms |
+| How many lines have a word that is nowhere | **0.5 ms** | 4.3 ms | 2.4 ms | 1,971 ms |
+| How many lines have two words in a row, such as `"received exception"` | **1.4 ms** | 51 ms | 384 ms | 1,882 ms |
+| Lines by the hour | **4.3 ms** | 18 ms | 6.2 ms | 4,821 ms |
+| Lines by level | **0.6 ms** | 0.7 ms | 2.5 ms | 2,706 ms |
+| The newest 50 lines of a rare level, such as `WARN` | **2.8 ms** | 8.3 ms | 13 ms | 13 ms |
+| How many lines have a word that begins with …, such as `16089*` | 54 ms | 258 ms | **2.1 ms** | 12,246 ms |
+| Which loggers speak of an address, such as `10.251.43.21` | 31 ms | 224 ms | **6.3 ms** | 1,611 ms |
+| All ten | **100 ms** | 663 ms | 436 ms | 28,674 ms |
+
+All four gave the same answers. The one difference is capitals: VictoriaLogs and Loki also tell `exception` from `Exception`, unless you ask them not to.
+
+- **VictoriaLogs** had the service, the level and the logger as its stream, and its files were merged before we looked at their size.
+- **Elasticsearch** had 4 GB for Java, its own mode for logs (`logsdb`), the type for messages that takes the least room (`match_only_text`), one shard without copies, and its files were merged into one. This is what the free license gives.
+- **Loki** had a stream for each level and connection, and zstd. It shows lines from years ago only after it has put them away, so it was asked to do that at once, and that time counts.
 
 ## JSON
 
-JSON
+The first three million events of [ClickHouse's benchmark for JSON](https://github.com/ClickHouse/ClickBench/tree/main/json): what people did on Bluesky, 1.45 GB, with the five questions of that benchmark. The third one is by the hour here, and by the hour of the day there.
+
+| | Bloodsaw | VictoriaLogs 1.57.0 |
+|---|---:|---:|
+| Lines a second, until they can be found | **1,500,000** | 670,000 |
+| Seconds of one core for a million lines | **4.2** | 10.1 |
+| On disk | **341 MB** | 398 MB |
+| Bytes for a line | **113.7** | 132.6 |
+| Memory when nothing happens | **8 MB** | 15 MB |
+| Most memory while taking lines | **895 MB** | 1.2 GB |
+| Most memory while answering | 504 MB | **265 MB** |
+| Ready after a start | 0.1 s | **0.1 s** |
+| Kinds of events | **1.1 ms** | 1.4 ms |
+| Kinds of events, with how many different people | 125 ms | **65 ms** |
+| Kinds of events by the hour | 6.5 ms | **4.1 ms** |
+| The three people who posted first | 106 ms | **62 ms** |
+| The three people with the longest activity | can't | **85 ms** |
+
+VictoriaLogs had the kind, the operation and the collection as its stream, as in ClickHouse's own scripts. Those are what these questions ask about, so it reads less. Bloodsaw knows nothing about the events in advance. It can't answer the last question, because it can't take one result from another.
 
 ## A billion lines
 
-BILLION
+[`copies.c`](copies.c) makes 90 copies of the Hadoop log, each with days and ids of its own: 1,005,806,610 lines, 142 GB. Bloodsaw took them from a pipe in BILTIME. They take BILSIZE.
+
+BILTABLE
 
 ## Is it right?
 
-RIGHT
+- **Answers:** [`right.py`](right.py) asks 837 questions about lines from Hadoop, a supercomputer, Bluesky and lines that it makes up, and works them out in plain Python from the raw files as well. It does so after an import, after sending, and after a `kill -9`. It also reads back every field of every line. All of it agrees.
+- **Crashes:** [`crash.py`](crash.py) kills Bloodsaw while eight senders pour lines in. After 39 kills in 40 seconds, all 9.4 million lines that were confirmed were there. No request was there for a part.
+- **A full disk:** [`full.py`](full.py) fills a disk to the last byte. Senders hear within a third of a second that they should try later, everything that was confirmed is there, and with more room it goes on.
+- **Odd requests:** [`odd.py`](odd.py) sends tens of thousands of requests that no program would send, to every address.
+- **Real senders:** [`senders.py`](senders.py) starts the Datadog Agent, the OpenTelemetry Collector, Filebeat, Logstash, Fluent Bit, Vector, Promtail, Grafana Alloy, Docker's log drivers and `logger`, each as it comes from its maker, and looks for each of 200 lines with its fields. All of them arrive once. Only syslog over UDP can lose one on the way.
 
 ## Do it yourself
 
-DO
+The data isn't in this repository. Get HDFS_v1 from Loghub, and `bluesky/file_0001.json.gz` and the next ones as ClickBench says.
+
+```sh
+python3 bench/rivals.py prepare hdfs HDFS.log work
+python3 bench/rivals.py run bloodsaw hdfs work ./bloodsaw
+python3 bench/rivals.py run victorialogs hdfs work ./victoria-logs-prod
+python3 bench/rivals.py run elasticsearch hdfs work elasticsearch-9.6.0/bin/elasticsearch
+python3 bench/rivals.py run loki hdfs work ./loki
+python3 bench/rivals.py table hdfs work
+
+cc -O2 -o copies bench/copies.c && ./copies HDFS.log 90 | ./bloodsaw import -
+```

@@ -41,6 +41,8 @@ pub struct Totals {
     /// Lines that weren't taken because the disk is full, since the start.
     pub refused: u64 = 0
     pub full: bool = false
+    /// Bytes that something damaged, so that nobody can read them any more.
+    pub damaged: u64 = 0
 }
 
 /// A block, and the file it is in.
@@ -109,6 +111,8 @@ priv struct Tables {
     full: std.sync.Atomic<bool>
     refused: std.sync.Atomic<u64>
     asking: std.sync.Atomic<u64>
+    /// Bytes of files that couldn't be read at the start.
+    damaged: u64
 }
 
 priv fn Tables.with<R>(t: Tables, i: u64, f: (mut Shard) -> R from { f }) -> R {
@@ -189,27 +193,45 @@ priv fn append(path: str, bytes: [u8], sync: bool) -> u64 needs { std.sys.Fs } f
     was
 }
 
-/// Reads a log back into the table. A record that was cut off by a crash ends it.
-priv fn Shard.replay(mut s: Shard, path: str, write: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Where the record ends that begins here, if it is a whole one.
+@overflow(wrap)
+priv fn record_end(log: [u8], at: u64) -> Option<u64> {
+    if at + LOG_HEAD > log.len() { return .None }
+    let end = at + LOG_HEAD + std.bytes.load_u32_le(log, at).to_u64()
+    if end > log.len() || log[at + 16] == 0 || log[at + 16] > LAST_KIND || at + LOG_HEAD + std.bytes.load_u16_le(log, at + 18).to_u64() > end { return .None }
+    // A look at the time saves working out most checksums, when this looks for the next record behind a damaged one.
+    let day = std.bytes.load_u64_le(log, at + 8) / DAY_NS.to_u64()
+    if day > 80_000 || std.hash.crc32c(log[at + 8..end]) != std.bytes.load_u32_le(log, at + 4) { .None } else { .Some(end) }
+}
+
+/// Reads a log back into the table. What a crash cut off at the end is taken away. If something damaged a record before
+/// that, the others still count.
+priv fn Shard.replay(mut s: Shard, path: str, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let log = std.sys.Fs.read(path)?
     let at: u64 = 0
+    let good: u64 = 0
+    let lost: u64 = 0
     while at + LOG_HEAD <= log.len() {
-        let end = at + LOG_HEAD + std.bytes.load_u32_le(log, at).to_u64()
-        if end > log.len() || std.hash.crc32c(log.view_range(at + 8, end)) != std.bytes.load_u32_le(log, at + 4) { break }
-        let extra = std.bytes.load_u16_le(log, at + 18).to_u64()
+        let .Some(end) = record_end(log, at) else {
+            at += 1
+            continue
+        }
+        lost += at - good
         let from = at + LOG_HEAD
-        if from + extra > end { break }
+        let extra = std.bytes.load_u16_le(log, at + 18).to_u64()
         let d = Delivery { kind: log[at + 16], packed: log[at + 17], now: std.bytes.load_u64_le(log, at + 8).to_i64(), extra: std.text.from_utf8_lossy(log.view_range(from, from + extra)) }
         // It was read before, so it can be read again.
         let _: Option<u64> = try take_in(mut s.table, log.view_range(from + extra, end), d)
         at = end
+        good = end
     }
-    if at < log.len() && write {
+    if good < log.len() && write {
         let fd = std.sys.Fs.open(path, .ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.truncate(fd, at)?
+        std.sys.Fs.truncate(fd, good)?
     }
-    s.logged = at
+    s.logged = good
+    lost
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -305,22 +327,57 @@ priv fn Tables.add(t: Tables, body: [u8], d: Delivery) -> u64 needs { std.sys.Fs
 // ---------------------------------------------------------------------------------------------------------
 // Opening a folder
 
-/// Finds the blocks in a file. What a crash left half written at the end is taken away.
-priv fn read_file(path: str, day: i64, write: bool, mut out: Vec<BlockRef>) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Finds the blocks in a file, and returns how many bytes of it are damaged. What a crash left half written at the end is
+/// taken away, because its lines are still in a log. If something damaged the head of a block, the next ones still count.
+priv fn read_file(path: str, day: i64, write: bool, mut out: Vec<BlockRef>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let at: u64 = 0
+    let lost: u64 = 0
     let fd = std.sys.Fs.open(path, if write { .ReadWrite } else { .Read })?
     defer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.size(fd)?
     let head = std.bytes.Bytes.new()
     while at + HEAD <= size {
-        head.clear()
-        while head.len() < HEAD { if std.sys.Fs.read_at(fd, at + head.len(), HEAD - head.len(), mut head)? == 0 { break } }
-        let .Some(info) = read_head(head, at) else { break }
-        if at + info.len > size { break }
-        out.push(BlockRef { day, info })
-        at += info.len
+        read_some(fd, at, HEAD, mut head)?
+        if read_head(head, at) is .Some(info) {
+            if at + info.len > size { break }
+            out.push(BlockRef { day, info })
+            at += std.num.max(info.len, HEAD)
+            continue
+        }
+        // Without a next one, everything stays as it is, and new blocks come behind it.
+        let .Some(next) = next_block(fd, at + 1, size)? else { return lost + size - at }
+        lost += next - at
+        at = next
     }
     if at < size && write { std.sys.Fs.truncate(fd, at)? }
+    lost
+}
+
+priv fn read_some(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    into.clear()
+    while into.len() < len { if std.sys.Fs.read_at(fd, at + into.len(), len - into.len(), mut into)? == 0 { return } }
+}
+
+/// Where the next good block begins.
+priv fn next_block(fd: std.os.Fd, from: u64, size: u64) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = from
+    let piece = std.bytes.Bytes.new()
+    let head = std.bytes.Bytes.new()
+    while at + HEAD <= size {
+        read_some(fd, at, std.num.min(size - at, 1_000_000), mut piece)?
+        let i: u64 = 0
+        loop {
+            i = std.bytes.find(piece, i, piece.len(), MAGIC)
+            if i >= piece.len() { break }
+            read_some(fd, at + i, HEAD, mut head)?
+            if read_head(head, at + i) is .Some(_) { return .Some(at + i) }
+            i += 1
+        }
+        if piece.len() <= HEAD { break }
+        // The next piece begins a little earlier, for a head that lies across the border.
+        at += piece.len() - MAGIC.len()
+    }
+    .None
 }
 
 /// Opens a folder. Without `write` it only looks, and leaves every file as it is.
@@ -331,9 +388,10 @@ priv fn open_tables(dir: str, write: bool) -> Shared<Tables> needs { std.sys.Fs,
     }
     let blocks: Vec<BlockRef> = []
     let gens: Vec<u64> = Vec.filled(SHARDS, 1)
+    let lost: u64 = 0
     for d in std.sys.Fs.list("$dir/days")? {
         let .Some(day) = parse_day(d.name) else { continue }
-        for f in std.sys.Fs.list("$dir/days/${d.name}")? { if f.name.ends_with(".saw") { read_file("$dir/days/${d.name}/${f.name}", day, write, mut blocks)? } }
+        for f in std.sys.Fs.list("$dir/days/${d.name}")? { if f.name.ends_with(".saw") { lost += read_file("$dir/days/${d.name}/${f.name}", day, write, mut blocks)? } }
     }
     for b in blocks { if b.info.shard < SHARDS && b.info.gen >= gens[b.info.shard] { gens[b.info.shard] = b.info.gen + 1 } }
     let imported: u64 = 1
@@ -350,7 +408,7 @@ priv fn open_tables(dir: str, write: bool) -> Shared<Tables> needs { std.sys.Fs,
     errdefer drop_shards(move shards)
     for i in 0..SHARDS {
         let s = Shard { table: Table.new(), gen: gens[i] }
-        if logs.contains((i, gens[i])) { s.replay(log_path(dir, i, s.gen), write)? }
+        if logs.contains((i, gens[i])) { lost += s.replay(log_path(dir, i, s.gen), write)? }
         shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(move s)))
     }
     // An older log was only waiting to be removed, because its lines are in a block. If that block isn't there, because it
@@ -362,10 +420,10 @@ priv fn open_tables(dir: str, write: bool) -> Shared<Tables> needs { std.sys.Fs,
             continue
         }
         let s = Shard { table: Table.new(), gen }
-        s.replay(log_path(dir, shard, gen), true)?
+        lost += s.replay(log_path(dir, shard, gen), true)?
         if s.table.rows() > 0 { blocks.push(s.write_block(dir, shard, day_of(std.time.wall_ns()))?) }
     } }
-    std.sync.Shared.new(Tables { dir: dir.clone(), shards, blocks: std.sync.Mutex.new(move blocks), imported: std.sync.Atomic.new<u64>(imported), loose: std.sync.Mutex.new<Vec<str>>([]), full: std.sync.Atomic.new<bool>(false), refused: std.sync.Atomic.new<u64>(0), asking: std.sync.Atomic.new<u64>(0) })
+    std.sync.Shared.new(Tables { dir: dir.clone(), shards, blocks: std.sync.Mutex.new(move blocks), imported: std.sync.Atomic.new<u64>(imported), loose: std.sync.Mutex.new<Vec<str>>([]), full: std.sync.Atomic.new<bool>(false), refused: std.sync.Atomic.new<u64>(0), asking: std.sync.Atomic.new<u64>(0), damaged: lost })
 }
 
 priv fn close_tables(move t: Shared<Tables>) {
@@ -474,7 +532,7 @@ priv fn Tables.fields(t: Tables, mut all: Map<str, (u64, u64)>) -> Vec<u64> {
 }
 
 priv fn Tables.totals(t: Tables) -> Totals {
-    let sum = Totals { first: std.i64.MAX, last: std.i64.MIN, refused: t.refused.load(.Relaxed), full: t.full.load(.Relaxed) }
+    let sum = Totals { first: std.i64.MAX, last: std.i64.MIN, refused: t.refused.load(.Relaxed), full: t.full.load(.Relaxed), damaged: t.damaged }
     t.blocks.with({ bs => for b in bs {
         sum.lines += b.info.rows
         sum.bytes += b.info.len
@@ -631,4 +689,60 @@ test "a damaged block doesn't hide the others" {
             assert a.total == 11 && a.lost == 1_000 && a.cuts[0][0].count == 11 && a.lines.len() == 5 && a.warning().starts_with("1,000 lines can't be read")
         }
     }
+}
+
+/// Writes nonsense over a place in a file.
+priv fn damage(path: str, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, at, "oops oops oops")?
+}
+
+test "what comes behind something damaged is still there" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("behind")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let now = 20_000 * DAY_NS
+        let file = ""
+        let log = ""
+        provide { Store.Disk(dir.clone()) } {
+            for i in 0..3u64 {
+                let _ = send_some(i * 1_000, 1_000, now)?
+                Store.flush(now)?
+            }
+            for i in 0..5u64 { let _ = send_some(i * 10, 10, now)? }
+            assert count_all()?.0 == 3_050 && Store.totals().damaged == 0
+            file = Store.path_of(Store.blocks(0, std.i64.MAX, [])[1])
+            log = "$dir/logs/${std.sys.Fs.list("$dir/logs")?[0].name}"
+            // The head of the second block, and the third of five requests in the log.
+            damage(file, Store.blocks(0, std.i64.MAX, [])[1].info.at + 20)?
+            damage(log, std.sys.Fs.read(log)?.len() / 2)?
+        }
+        for _ in 0..2u64 {
+            provide { Store.Disk(dir.clone()) } {
+                let t = Store.totals()
+                assert t.blocks == 2 && t.damaged > 100 && count_all()?.0 >= 2_040
+            }
+        }
+        provide { Store.Disk(dir.clone()) } {
+            assert count_all()?.0 == 2_040 && send_some(0, 7, now)? == 7
+            Store.flush(now)?
+        }
+        provide { Store.Disk(dir.clone()) } { assert count_all()?.0 == 2_047 && Store.totals().blocks == 3 }
+        // Without a good block behind it, new ones still come behind the damaged one, and are found.
+        damage(file, last_block_at(dir)? + 9)?
+        provide { Store.Disk(dir.clone()) } {
+            assert count_all()?.0 == 2_000 && send_some(0, 3, now)? == 3
+            Store.flush(now)?
+        }
+        provide { Store.Disk(dir.clone()) } { assert count_all()?.0 == 2_003 }
+    }
+}
+
+/// Where the last block of a folder with one file begins.
+priv fn last_block_at(dir: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let at: u64 = 0
+    provide { Store.Look(dir.clone()) } { for b in Store.blocks(0, std.i64.MAX, []) { at = std.num.max(at, b.info.at) } }
+    at
 }

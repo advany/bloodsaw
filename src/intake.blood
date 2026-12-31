@@ -19,6 +19,7 @@ pub const KIND_SPLUNK_RAW: u8 = 8
 pub const KIND_SYSLOG: u8 = 9
 /// Lines of a file, as text or as JSON.
 pub const KIND_LINES: u8 = 10
+pub const LAST_KIND: u8 = KIND_LINES
 
 pub const PACKED_NONE: u8 = 0
 pub const PACKED_GZIP: u8 = 1
@@ -217,11 +218,12 @@ priv fn otlp_value(mut t: Table, mut line: Draft, name: [u8], v: std.json.Cursor
     } else if c.opt_field("intValue")? is .Some(x) {
         // Whole numbers are texts in this JSON.
         let raw = std.bytes.trim_ascii(x.raw()?)
-        line.field(mut t, name, TAG_NUM, if raw.len() > 2 && raw[0] == '"' { raw[1..raw.len() - 1] } else { raw })
+        line.number_field(mut t, name, raw)
     } else if c.opt_field("doubleValue")? is .Some(x) {
-        line.field(mut t, name, TAG_NUM, std.bytes.trim_ascii(x.raw()?))
+        line.number_field(mut t, name, x.raw()?)
     } else if c.opt_field("boolValue")? is .Some(x) {
-        line.field(mut t, name, TAG_BOOL, std.bytes.trim_ascii(x.raw()?))
+        let raw = std.bytes.trim_ascii(x.raw()?)
+        line.field(mut t, name, if std.bytes.eq(raw, "true") || std.bytes.eq(raw, "false") { TAG_BOOL } else { TAG_JSON }, raw)
     } else if c.opt_field("kvlistValue")? is .Some(x) {
         if x.opt_field("values")? is .Some(list) {
             let e = list
@@ -269,7 +271,7 @@ priv fn otlp_json(v: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json
         out.push_byte('}')
     } else if v.opt_field("intValue")? is .Some(x) {
         let raw = std.bytes.trim_ascii(x.raw()?)
-        out.push_bytes(if raw.len() > 2 && raw[0] == '"' { raw[1..raw.len() - 1] } else { raw })
+        out.push_bytes(if raw.len() > 2 && raw[0] == '"' && is_any_number(raw[1..raw.len() - 1]) { raw[1..raw.len() - 1] } else { raw })
     } else {
         for key in ["stringValue", "doubleValue", "boolValue", "bytesValue"] {
             if v.opt_field(key)? is .Some(x) {
@@ -395,7 +397,7 @@ priv fn wire_value(mut t: Table, mut line: Draft, name: [u8], b: [u8], from: u64
             }
             2 => line.field(mut t, name, TAG_BOOL, if w.x == 0 { "false" } else { "true" })
             3 => line.field(mut t, name, TAG_NUM, "${w.x.to_i64()}")
-            4 => line.field(mut t, name, TAG_NUM, show_f64(std.f64.from_bits(w.x)))
+            4 => line.number_field(mut t, name, show_f64(std.f64.from_bits(w.x)))
             5 => {
                 let out = std.bytes.Bytes.new()
                 wire_json(b, from, to, mut out)?
@@ -412,7 +414,8 @@ priv fn wire_value(mut t: Table, mut line: Draft, name: [u8], b: [u8], from: u64
 
 /// A number as JSON has it: `12`, and not `12.0`.
 pub fn show_f64(x: f64) -> str {
-    if x.is_nan() || x.is_infinite() { return "0" }
+    if x.is_nan() { return "NaN" }
+    if x.is_infinite() { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
     let s = "$x"
     if s.ends_with(".0") { s[..s.len() - 2].clone() } else { s }
 }
@@ -442,7 +445,10 @@ priv fn wire_json(b: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) fails {
             1 => std.json.push_str(mut out, std.text.from_utf8_lossy(b[w.from..w.to]))
             2 => out.push_str(if w.x == 0 { "false" } else { "true" })
             3 => out.push_i64(w.x.to_i64())
-            4 => out.push_str(show_f64(std.f64.from_bits(w.x)))
+            4 => {
+                let text = show_f64(std.f64.from_bits(w.x))
+                if is_any_number(text) { out.push_str(text) } else { std.json.push_str(mut out, text) }
+            }
             5 => {
                 out.push_byte('[')
                 let inner = w.from
@@ -806,7 +812,7 @@ priv fn syslog_line(mut t: Table, mut line: Draft, s: [u8]) {
     if s.len() > 2 && s[0] == '<' {
         let close = std.bytes.find_byte(s, 0, std.num.min(s.len(), 6), '>')
         let pri: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(s[1..std.num.max(close, 1)]))
-        if pri is .Some(p) && p < 192 {
+        if pri is .Some(p) && p < 192 && close < s.len() && s[close] == '>' {
             line.sender_status("${p % 8}")
             line.field(mut t, "syslog.facility", TAG_STR, FACILITIES[p / 8])
             at = close + 1
@@ -896,6 +902,31 @@ test "what the Datadog Agent sends" {
     assert lines_from(KIND_DATADOG, "{\"message\":\"a\",\"x\":{\"y\":1}}\n{\"message\":\"b\"}", "ddsource=curl&service=s&ddtags=env%3Adev") == ["@x.y=1# env=dev message=a service=s source=curl status=info", "env=dev message=b service=s source=curl status=info"]
     assert lines_from(KIND_DATADOG, "plain ERROR text\nand more", "service=s") == ["message=plain ERROR text service=s status=error", "message=and more service=s status=info"]
     assert lines_from(KIND_DATADOG, "[1]", "")[0].starts_with("400") && lines_from(KIND_DATADOG, "{\"a\":", "")[0].starts_with("400")
+}
+
+test "messages that end too early" {
+    // Every beginning of a message, and every message without one of its bytes.
+    for m in ["<34>1 2003-10-11T22:14:15.003Z host su 12 ID47 [x@1 a=\"b\\\"c\" d=\"e\"][y z=\"\"] text", "<34>Oct 11 22:14:15 mymachine su[12]: 'su root' failed", "<000191>x", "<13>1 - - - - - -", "su[5", "<13>Oct 11 22:14:15 h:"] {
+        for i in 0..=m.len() {
+            let body: Vec<u8> = []
+            let less = "${m[..i]}${if i < m.len() { m[i + 1..] } else { "" }}"
+            for x in [m[..i].clone(), less] {
+                push_len(mut body, x.len())
+                body.push_str(x)
+            }
+            for line in lines_from(KIND_SYSLOG, body, "") { assert !line.starts_with("400") }
+        }
+    }
+}
+
+/// A record of OpenTelemetry with this value as a field, and in a list.
+priv fn with_value(v: str) -> str { "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\"x\"},\"attributes\":[{\"key\":\"n\",\"value\":$v},{\"key\":\"l\",\"value\":{\"arrayValue\":{\"values\":[$v]}}}]}]}]}]}" }
+
+test "numbers that are none" {
+    assert lines_from(KIND_OTLP_JSON, with_value("{\"intValue\":\"5\"}"), "") == ["@l=[5] @n=5# message=x status=info"]
+    assert lines_from(KIND_OTLP_JSON, with_value("{\"intValue\":\"{\\\"a\\\":\"}"), "") == ["@l=[\"{\\\"a\\\":\"] @n={\\\"a\\\": message=x status=info"]
+    assert lines_from(KIND_OTLP_JSON, with_value("{\"doubleValue\":\"NaN\"}"), "") == ["@l=[\"NaN\"] @n=NaN message=x status=info"]
+    assert is_any_number("1.5e+300") && is_any_number("-0") && !is_any_number("1e") && !is_any_number("007") && !is_any_number("NaN") && !is_any_number("") && show_f64(1.0 / 0.0) == "Infinity"
 }
 
 test "OpenTelemetry's JSON" {

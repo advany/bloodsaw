@@ -1,7 +1,7 @@
 /// Whole numbers, made small before they are squeezed. Each becomes its distance to the smallest one, or its step from
 /// the one before. Then all lowest bytes stand together, all second bytes, and so on, which squeezes well.
 ///
-///     u8 how (1 for steps) and bytes for each number, u64 base, lowest bytes…, second bytes…
+///     u8 how (16 for steps) and bytes for each number, u64 base, lowest bytes…, second bytes…
 namespace bloodsaw
 
 /// How many bits a number needs.
@@ -37,10 +37,18 @@ pub fn cost_of(xs: [u64]) -> Cost {
     Cost { plain: bits_of(high - low), steps: sum / xs.len() }
 }
 
+/// How a list of numbers is packed: as steps or not, in how many bytes, and from where it counts.
+@derive(Copy)
+pub struct Packing { pub how: u8, pub base: u64 }
+
+pub fn Packing.width(p: Packing) -> u64 { (p.how & 15).to_u64() }
+pub fn Packing.has_steps(p: Packing) -> bool { p.how & 16 != 0 }
+
+/// Writes the bytes of numbers, and says how they are packed.
 @overflow(wrap)
-pub fn push_numbers(mut out: Vec<u8>, xs: [u64]) {
+pub fn push_planes(mut out: Vec<u8>, xs: [u64]) -> Packing {
     let n = xs.len()
-    if n == 0 { return }
+    if n == 0 { return Packing { how: 0, base: 0 } }
     let low = std.u64.MAX
     let high: u64 = 0
     // All steps on top of each other: the highest bit says how wide they are.
@@ -58,8 +66,6 @@ pub fn push_numbers(mut out: Vec<u8>, xs: [u64]) {
     let steps = sum < bits_of(high - low) * n
     let width = (bits_of(if steps { all } else { high - low }) + 7) / 8
     let base = if steps { xs[0] } else { low }
-    out.push((if steps { 16 } else { 0 }) | width.to_u8())
-    out.push_u64_le(base)
     let at = out.len()
     out.resize_u8(at + n * width, 0)
     for k in 0..width {
@@ -75,24 +81,43 @@ pub fn push_numbers(mut out: Vec<u8>, xs: [u64]) {
             for i in 0..n { to[i] = ((xs[i] - base) >> shift).to_u8() }
         }
     }
+    Packing { how: (if steps { 16 } else { 0 }) | width.to_u8(), base }
 }
 
-/// How many bytes `n` numbers take that start here.
-pub fn numbers_len(b: [u8], at: u64, n: u64) -> u64 { if n == 0 { 0 } else { 9 + (b[at] & 15).to_u64() * n } }
+pub fn push_packing(mut out: Vec<u8>, p: Packing) {
+    out.push(p.how)
+    out.push_u64_le(p.base)
+}
+
+pub fn read_packing(b: [u8], mut at: u64) -> Packing {
+    at += 9
+    Packing { how: b[at - 9], base: std.bytes.load_u64_le(b, at - 8) }
+}
+
+/// Numbers with how they are packed in front of them.
+pub fn push_numbers(mut out: Vec<u8>, xs: [u64]) {
+    if xs.len() == 0 { return }
+    let bytes: Vec<u8> = []
+    push_packing(mut out, push_planes(mut bytes, xs))
+    out.push_bytes(bytes)
+}
 
 /// Reads `n` numbers back, and moves on.
-@overflow(wrap)
 pub fn read_numbers(b: [u8], mut at: u64, n: u64) -> Vec<u64> {
     if n == 0 { return [] }
-    let steps = b[at] & 16 != 0
-    let width = (b[at] & 15).to_u64()
-    let base = std.bytes.load_u64_le(b, at + 1)
+    let p = read_packing(b, mut at)
+    let out = read_planes(b, at, n, p)
+    at += p.width() * n
+    out
+}
+
+/// Reads numbers of which the packing is known. `at` is where their bytes begin.
+@overflow(wrap)
+pub fn read_planes(b: [u8], at: u64, n: u64, p: Packing) -> Vec<u64> {
     let out: Vec<u64> = Vec.filled(n, 0)
-    at += 9
-    if width > 0 { widen(b[at..at + n], mut out) }
-    for k in 1..width { widen_more(b[at + k * n..at + k * n + n], k * 8, mut out) }
-    at += width * n
-    if steps { add_up(base, mut out) } else { lift(base, mut out) }
+    if p.width() > 0 { widen(b[at..at + n], mut out) }
+    for k in 1..p.width() { widen_more(b[at + k * n..at + k * n + n], k * 8, mut out) }
+    if p.has_steps() { add_up(p.base, mut out) } else { lift(p.base, mut out) }
     out
 }
 
@@ -176,9 +201,7 @@ test "numbers come back" {
     let at: u64 = 3
     for xs in sets {
         let before = at
-        let len = if xs.len() == 0 { 0 } else { numbers_len(out, at, xs.len()) }
-        assert read_numbers(out, mut at, xs.len()) == xs
-        assert at - before == len
+        assert read_numbers(out, mut at, xs.len()) == xs && (at > before) == (xs.len() > 0)
     }
     assert at == out.len()
 }

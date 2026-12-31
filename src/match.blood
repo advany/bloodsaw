@@ -530,7 +530,7 @@ priv fn Table.whole_known(mut t: Table, col: u64, loose: bool, s: str) -> Vec<Kn
             let word = vars.view_range(at, at + len)
             at += len
             let hits = Bits.new(lines)
-            if !t.find_in_stream(col, code, first + h, word, loose, mut memo, mut hits)? {
+            if !t.find_in_stream(col, code, first + h, word, true, loose, mut memo, mut hits)? {
                 any = false
                 break
             }
@@ -870,8 +870,11 @@ priv fn Table.try_ways(mut t: Table, col: u64, code: u64, spots: Vec<Spot>, ways
             let hits = Bits.new(lines)
             let there = if s.part > 0 {
                 let (a, b) = UUID_PARTS[s.part - 1]
-                t.test_in_stream(col, code, first + s.hole, [], mut memo, mut hits, { x => x.len() == 36 && seq[k].fits(x[a..b]) })?
-            } else if seq[k] is .Word(w) { t.find_in_stream(col, code, first + s.hole, w, true, mut memo, mut hits)? } else { t.test_in_stream(col, code, first + s.hole, seq[k].start(), mut memo, mut hits, { x => seq[k].fits(x) })? }
+                t.test_in_stream(col, code, first + s.hole, mut hits, { x => x.len() == 36 && seq[k].fits(x[a..b]) })?
+            } else if seq[k] is .Word(w) { t.find_in_stream(col, code, first + s.hole, w, true, true, mut memo, mut hits)? } else {
+                let start = seq[k].start()
+                if start.len() > 0 { t.find_in_stream(col, code, first + s.hole, start, false, true, mut memo, mut hits)? } else { t.test_in_stream(col, code, first + s.hole, mut hits, { x => seq[k].fits(x) })? }
+            }
             if !there {
                 good = false
                 break

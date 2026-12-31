@@ -44,7 +44,9 @@ pub struct Column {
     /// For each pattern the first of its streams, counted from 1. With 0 its words are in `vars`.
     pub first: Vec<u32> = []
     pub streams: Vec<Stream> = []
+    /// Where the bytes of each stream are, and its head.
     pub places: Vec<Place> = []
+    pub heads: Words = Words {}
     /// The how-manieth line with its pattern each line is.
     pub ranks: Vec<u32> = []
 }

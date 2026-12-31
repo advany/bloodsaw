@@ -7,7 +7,7 @@
 /// which words are in the block (see `notes.blood`), and the directory which columns.
 namespace bloodsaw
 
-const MAGIC: [u8; 8] = b"BLDSAW01"
+pub const MAGIC: [u8; 8] = b"BLDSAW01"
 pub const HEAD: u64 = 128
 /// A pattern with fewer lines than this keeps its words line by line, and not in streams.
 const STREAM_ROWS: u32 = 16
@@ -126,6 +126,7 @@ pub struct BlockTools {
     priv streams: StreamTools = StreamTools {}
     priv gathered: Vec<Words> = []
     priv buffer: Vec<u8> = []
+    priv head: Vec<u8> = []
 }
 
 /// The lines in the order of their time. Lines of the same time stay in the order they came.
@@ -334,11 +335,14 @@ priv fn push_holes(c: Column, order: Vec<u32>, codes: Vec<u16>, counts: Vec<u64>
         for b in c.dict.entry(code) {
             if b < HOLE_UUID { continue }
             tools.buffer.clear()
-            push_stream(mut tools.buffer, tools.gathered[h], b == HOLE_UUID, mut tools.streams)
+            tools.head.clear()
+            push_stream(mut tools.head, mut tools.buffer, tools.gathered[h], b == HOLE_UUID, mut tools.streams)
             let p = f.add(tools.buffer)
             // Streams follow each other, so their lengths say where they are.
             push_len(mut table, p.len.to_u64() * 2 + (if p.frame != frame { 1 } else { 0 }))
             if p.frame != frame { push_len(mut table, p.frame.to_u64()) }
+            push_len(mut table, tools.head.len())
+            table.push_bytes(tools.head)
             frame = p.frame
             h += 1
         }
@@ -473,6 +477,7 @@ pub fn open_block_with(info: BlockInfo, mut tools: ReadTools) -> Table needs { S
 
 /// Makes sure that the bytes of a place are unpacked. `bytes_at` has them, until another place is opened.
 pub fn Opened.open_at(mut o: Opened, p: Place) needs { Source } fails { Damaged } {
+    if p.len == 0 { return }
     let i = p.frame.to_u64()
     if o.open_is != i + 1 {
         if i >= o.frames.len() { fail Damaged { what: "A block names a part that isn't there." } }
@@ -485,7 +490,7 @@ pub fn Opened.open_at(mut o: Opened, p: Place) needs { Source } fails { Damaged 
     if p.at.to_u64() + p.len.to_u64() > o.open.len() { fail Damaged { what: "A block names a part that isn't there." } }
 }
 
-pub fn Opened.bytes_at(o: Opened, p: Place) -> [u8] from { o } { o.open.view_range(p.at.to_u64(), p.at.to_u64() + p.len.to_u64()) }
+pub fn Opened.bytes_at(o: Opened, p: Place) -> [u8] from { o } { if p.len == 0 { o.open.view_range(0, 0) } else { o.open.view_range(p.at.to_u64(), p.at.to_u64() + p.len.to_u64()) } }
 
 /// The bytes of one place in the block, to keep.
 priv fn Opened.fetch(mut o: Opened, p: Place) -> Vec<u8> needs { Source } fails { Damaged } {
@@ -575,6 +580,9 @@ pub fn Table.need_holes(mut t: Table, col: u64) needs { Source } fails { Damaged
             }
             let len = (x >> 1).to_u32()
             t.cols[col].places.push(Place { frame, at: from, len })
+            let head = read_len(b, mut at)
+            t.cols[col].heads.push(b.view_range(at, at + head))
+            at += head
             t.cols[col].streams.push(Stream {})
             from += len
         }
@@ -585,29 +593,38 @@ pub fn Table.need_holes(mut t: Table, col: u64) needs { Source } fails { Damaged
 pub fn Table.need_stream(mut t: Table, col: u64, code: u64, stream: u64) needs { Source } fails { Damaged } {
     if t.cols[col].streams[stream].n > 0 { return }
     let b = t.opened.fetch(t.cols[col].places[stream])?
-    t.cols[col].streams[stream] = read_stream(b, t.cols[col].counts[code - 1].to_u64())
+    t.cols[col].streams[stream] = read_stream(t.cols[col].heads.at(stream), b, t.cols[col].counts[code - 1].to_u64())
 }
 
-/// Marks the lines of a pattern that have a word in one of its holes, or a word that passes a test. Without lines there is
-/// no stream, so this is only for blocks. The stream isn't unpacked for it, because most don't have the word.
-pub fn Table.find_in_stream(mut t: Table, col: u64, code: u64, stream: u64, word: [u8], loose: bool, mut memo: Vec<Asked>, mut hits: Bits) -> bool needs { Source } fails { Damaged } {
+/// Marks the lines of a pattern that have a word in one of its holes, or with `whole` off a word that begins like this. It
+/// is only for blocks. The stream stays closed if its head says enough, and mostly it does.
+pub fn Table.find_in_stream(mut t: Table, col: u64, code: u64, stream: u64, word: [u8], whole: bool, loose: bool, mut memo: Vec<Asked>, mut hits: Bits) -> bool needs { Source } fails { Damaged } {
     let lines = t.cols[col].counts[code - 1].to_u64()
-    t.open_stream(col, stream, lines)?
-    find_in(t.opened.bytes_at(t.cols[col].places[stream]), lines, word, loose, t.opened.pools, mut memo, mut hits)
+    if needs_pools(t.cols[col].heads.at(stream)) { t.need_pools()? }
+    let seen = glance(t.cols[col].heads.at(stream), word, whole, loose, t.opened.pools, mut memo)
+    if seen is .No { return false }
+    if seen is .All {
+        hits.fill(lines)
+        return true
+    }
+    t.opened.open_at(t.cols[col].places[stream])?
+    find_in(t.cols[col].heads.at(stream), t.opened.bytes_at(t.cols[col].places[stream]), lines, word, whole, loose, seen, t.opened.pools, mut hits)
 }
 
-pub fn Table.test_in_stream(mut t: Table, col: u64, code: u64, stream: u64, start: [u8], mut memo: Vec<Asked>, mut hits: Bits, good: [u8] -> bool from { good }) -> bool needs { Source } fails { Damaged } {
+/// The same for a word that passes a test.
+pub fn Table.test_in_stream(mut t: Table, col: u64, code: u64, stream: u64, mut hits: Bits, good: [u8] -> bool from { good }) -> bool needs { Source } fails { Damaged } {
     let lines = t.cols[col].counts[code - 1].to_u64()
-    t.open_stream(col, stream, lines)?
-    test_in(t.opened.bytes_at(t.cols[col].places[stream]), lines, start, t.opened.pools, mut memo, mut hits, good)
-}
-
-priv fn Table.open_stream(mut t: Table, col: u64, stream: u64, lines: u64) needs { Source } fails { Damaged } {
-    let place = t.cols[col].places[stream]
-    t.opened.open_at(place)?
-    if t.opened.has_pools || !needs_pools(t.opened.bytes_at(place), lines) { return }
-    t.need_pools()?
-    t.opened.open_at(place)?
+    if needs_pools(t.cols[col].heads.at(stream)) { t.need_pools()? }
+    match test_head(t.cols[col].heads.at(stream), good) {
+        .No => return false
+        .All => {
+            hits.fill(lines)
+            return true
+        }
+        _ => {}
+    }
+    t.opened.open_at(t.cols[col].places[stream])?
+    test_in(t.cols[col].heads.at(stream), t.opened.bytes_at(t.cols[col].places[stream]), lines, t.opened.pools, mut hits, good)
 }
 
 /// Makes sure that it is known which word of a stream belongs to which line, and where the words of other lines are.

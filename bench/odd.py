@@ -119,7 +119,10 @@ def read_all():
     """Every line with every field, over the pages of the API."""
     c, n, after = http.client.HTTPConnection('127.0.0.1', port, timeout=60), 0, None
     while True:
-        c.request('POST', '/api/v2/logs/events/search', json.dumps({'filter': {'query': '', 'from': '1', 'to': 'now+2d'}, 'page': {'limit': 1000, **({'cursor': after} if after else {})}}), {'Authorization': 'Bearer ' + KEY}); r = c.getresponse(); d = json.loads(r.read()); n += len(d['data']); after = d['meta'].get('page', {}).get('after')
+        c.request('POST', '/api/v2/logs/events/search', json.dumps({'filter': {'query': '', 'from': '1', 'to': 'now+2d'}, 'page': {'limit': 1000, **({'cursor': after} if after else {})}}), {'Authorization': 'Bearer ' + KEY}); r = c.getresponse(); b = r.read().decode()
+        try: d = json.loads(b)
+        except ValueError as e: raise ValueError(f'an answer isn’t JSON: … {b[max(0, e.pos - 120):e.pos + 60]!r}')
+        n += len(d['data']); after = d['meta'].get('page', {}).get('after')
         if not after: return n
 
 random.seed(seed); server = start(); crew = [threading.Thread(target=sender) for _ in range(8)] + [threading.Thread(target=syslog)]; [t.start() for t in crew]
@@ -131,7 +134,7 @@ try:
         except (http.client.HTTPException, OSError, ValueError) as e: alive = False; trouble.append(('reading it all back', repr(e)[:300]))
     statuses = {}; [statuses.__setitem__(s, statuses.get(s, 0) + n) for (_, s), n in seen.items()]
     print(f'seed {seed}: {sum(seen.values()):,} odd requests, answered with {dict(sorted(statuses.items()))}. {"It is still up" if alive and server.poll() is None else "IT STOPPED"}, and has {counts} lines before and after a restart.')
-    if not alive or server.poll() is not None: log.flush(); print(open(work + '.log').read()[:1500]); [print(m, p, (b or b'')[:400]) for m, p, b in recent[-12:]]; sys.exit(1)
+    if not alive or server.poll() is not None: [print('TROUBLE', t) for t in trouble[-3:]]; log.flush(); print(open(work + '.log').read()[:400]); [print(m, p, (b or b'')[:400]) for m, p, b in recent[-12:]]; sys.exit(1)
     if len(set(counts)) != 1: print('Lines are missing after the restart'); sys.exit(1)
     for t in trouble[:12]: print('TROUBLE', t)
     if trouble: sys.exit(1)
