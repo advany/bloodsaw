@@ -169,7 +169,7 @@ def inside(key, *nets):
 some = lambda key: next(l.f[key] for l in lines if key in l.f); trace, request = some('trace_id'), some('@request'); block = re.search(r'blk_-?(\d+)', files.get('hdfs.log', ['blk_123456789'])[0])[1]
 questions = [
     ('', lambda l: True), ('timeout', W('timeout')), ('TIMEOUT after', And(W('timeout'), W('after'))), ('"timeout after"', W('timeout', 'after')), ('"connection refused"', W('connection', 'refused')), ('connection-refused', W('connection', 'refused')), ('"refused connection"', W('refused', 'connection')),
-    ('user', W('user')), ('user*', R('user.*')), ('*out', R('.*out')), ('*ime*', R('.*ime.*')), ('t*t', R('t.*t')), ('zoë', W('zoë')), ('größe', W('größe')), ('o’brien', W('o’brien')), ('错误', W('错', '误')), ('李雷 -paris', And(W('李', '雷'), Not(W('paris')))),
+    ('user', W('user')), ('user*', R('user.*')), ('*out', R('.*out')), ('*ime*', R('.*ime.*')), ('t*t', R('t.*t')), ('t?meout', Or(R('t.meout'), W('t', 'meout'))), ('connection?refused', Or(R('connection.refused'), W('connection', 'refused'))), ('core?42', Or(R('core.42'), W('core', '42'))), ('use?', Or(R('use.'), W('use'))), ('-use?', Not(Or(R('use.'), W('use')))), ('zoë', W('zoë')), ('größe', W('größe')), ('o’brien', W('o’brien')), ('错误', W('错', '误')), ('李雷 -paris', And(W('李', '雷'), Not(W('paris')))),
     ('404', W('404')), ('10.0.0.1', W('10.0.0.1')), ('8080', W('8080')), ('"10.0.0.1 8080"', W('10.0.0.1', '8080')), ('1,234', W('1,234')), ('core.42', W('core', '42')), ('v1.2.3', W('v1.2.3')), ('disk full', And(W('disk'), W('full'))), ('"access denied" OR "disk full"', Or(W('access', 'denied'), W('disk', 'full'))),
     (request, W(*words(request))), (request[-12:], W(request[-12:])), (request[9:13], W(request[9:13])), (f'@request:{request}', F('@request', request)), (f'trace_id:{trace}', F('trace_id', trace)), (f'trace_id:{trace[:8]}*', G('trace_id', trace[:8] + '.*')), ('trace_id:*', Has('trace_id')),
     ('status:error', F('status', 'error')), ('status:(error OR warn) -timeout', And(Or(F('status', 'error'), F('status', 'warn')), Not(W('timeout')))), ('-status:info', Not(F('status', 'info'))), ('service:web', F('service', 'web')), ('service:api', Low('service', 'api')), ('service:w*', G('service', 'w.*', re.I)), ('-service:*', Not(Has('service'))), ('host:h3', F('host', 'h3')),
@@ -220,7 +220,7 @@ def total(q, **more): b = ask('/api/v2/logs/analytics/aggregate', {'filter': {'q
 
 def start(*options):
     global server
-    server = subprocess.Popen([bin, *options, '--data', work + '/' + way.split()[0], '--port', str(port), '--keep', '0'], env={**os.environ, 'BLOODSAW_KEY': KEY}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    server = subprocess.Popen([bin, *options, '--data', work + '/' + way.split()[0], '--port', str(port), '--keep', '0'], env={**os.environ, 'BLOODSAW_KEY': KEY, 'BLOODSAW_SEND_KEY': 'off'}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(200):
         try: urllib.request.urlopen(f'http://127.0.0.1:{port}/health'); return
         except OSError: time.sleep(.05)

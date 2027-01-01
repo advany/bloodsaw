@@ -217,20 +217,24 @@ priv fn push_event(mut out: std.bytes.Bytes, l: Line) {
         } else { for (_, v) in values_in("${if tag == TAG_JSON { "j" } else { "s" }}$text") { tags.push("$key:$v") } }
     }
     out.push_str(",\"tags\":${std.json.encode(tags)},\"attributes\":")
-    push_nested(mut out, deep)
+    push_nested(mut out, deep, 0)
     out.push_str("}}")
 }
 
 /// A value as JSON.
 pub fn push_value(mut out: std.bytes.Bytes, tag: u8, text: str) { if tag == TAG_STR || tag == TAG_NUM && !is_any_number(text) { std.json.push_str(mut out, text) } else { out.push_str(text) } }
 
+/// Objects in objects, up to this deep. A name can have thousands of dots, and a thread hasn't room for all of them.
+const MOST_NESTED: u64 = 50
+
 /// `http.status_code` and `http.method` become one object `http` again.
-priv fn push_nested(mut out: std.bytes.Bytes, fields: Vec<(str, u8, str)>) {
+priv fn push_nested(mut out: std.bytes.Bytes, fields: Vec<(str, u8, str)>, depth: u64) {
     out.push_byte('{')
     let done: Vec<str> = []
     let any = false
     for (key, tag, text) in fields {
-        let cut: Option<u64> = try key.find(".")
+        let dot: Option<u64> = try key.find(".")
+        let cut: Option<u64> = if depth < MOST_NESTED { dot } else { .None }
         let name = if cut is .Some(i) { key[..i].clone() } else { key.clone() }
         // A name that has a value of its own as well as fields keeps its fields under their full names.
         let both = cut is .Some(_) && fields.any({ f => f.0 == name })
@@ -250,7 +254,7 @@ priv fn push_nested(mut out: std.bytes.Bytes, fields: Vec<(str, u8, str)>) {
         any = true
         std.json.push_str(mut out, name)
         out.push_byte(':')
-        push_nested(mut out, inner)
+        push_nested(mut out, inner, depth + 1)
     }
     out.push_byte('}')
 }
@@ -682,6 +686,10 @@ test "times in questions" {
 
 test "attributes become objects again" {
     let out = std.bytes.Bytes.new()
-    push_nested(mut out, [("http.status_code", TAG_NUM, "200"), ("a", TAG_STR, "x\"y"), ("http.url.path", TAG_STR, "/"), ("a.b", TAG_NUM, "1"), ("l", TAG_JSON, "[1]")])
+    push_nested(mut out, [("http.status_code", TAG_NUM, "200"), ("a", TAG_STR, "x\"y"), ("http.url.path", TAG_STR, "/"), ("a.b", TAG_NUM, "1"), ("l", TAG_JSON, "[1]")], 0)
     assert out.to_str()? == "{\"http\":{\"status_code\":200,\"url\":{\"path\":\"/\"}},\"a\":\"x\\\"y\",\"a.b\":1,\"l\":[1]}"
+    // A name with very many dots.
+    let deep = std.bytes.Bytes.new()
+    push_nested(mut deep, [(".".repeat(100_000), TAG_NUM, "1"), ("a.".repeat(50_000), TAG_NUM, "2")], 0)
+    assert is_json(deep)
 }

@@ -8,7 +8,7 @@ bin, seconds, port, KEY = sys.argv[1], float((sys.argv[2:] or [40])[0]), int(os.
 work = tempfile.mkdtemp(prefix='crash-', dir=os.environ.get('TMP_IN')); LINES = 700; over = threading.Event(); sent = {}; tries = {}; numbers = iter(range(1, 10 ** 9)); lock = threading.Lock()
 
 def start():
-    p = subprocess.Popen([bin, '--data', work, '--port', str(port)], env={**os.environ, 'BLOODSAW_KEY': KEY}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); t = time.time()
+    p = subprocess.Popen([bin, '--data', work, '--port', str(port)], env={**os.environ, 'BLOODSAW_KEY': KEY, 'BLOODSAW_SEND_KEY': 'off'}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); t = time.time()
     while time.time() - t < 30:
         try: urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=5); return p, time.time() - t
         except OSError: time.sleep(.005)
@@ -45,7 +45,7 @@ try:
     while time.time() < end:
         time.sleep(random.choice([.05, .3, 1, 2, 3])); server.kill(); server.wait(); kills += 1
         if random.random() < .3: # Also in the middle of getting up.
-            q = subprocess.Popen([bin, '--data', work, '--port', str(port)], env={**os.environ, 'BLOODSAW_KEY': KEY}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(random.random() * .1); q.kill(); q.wait(); kills += 1
+            q = subprocess.Popen([bin, '--data', work, '--port', str(port)], env={**os.environ, 'BLOODSAW_KEY': KEY, 'BLOODSAW_SEND_KEY': 'off'}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(random.random() * .1); q.kill(); q.wait(); kills += 1
         server, took = start(); slowest = max(slowest, took)
     over.set(); [t.join() for t in crew]; server.kill(); server.wait(); kills += 1; server, took = start()
     def ask(low):

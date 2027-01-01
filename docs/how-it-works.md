@@ -4,7 +4,7 @@ One program takes in the lines, keeps them, finds them again, and draws the page
 
 - **Every line is cut in two.** Programs write the same sentences over and over, with other numbers in them. So `Served block blk_38865 to /10.251.43.21` is kept as the sentence `Served block blk_* to /*`, once, and a column for each star. Names stay in the sentence. Everything with a digit goes in a column.
 - **Every field is a column.** Values that come back often are kept once, with a small number for each line that says which one. Numbers that go up slowly, ids, hashes and times each have their own way to take little room, and [zstd](https://facebook.github.io/zstd/) squeezes what is left.
-- **Most of it is never read.** 65,000 lines are a block. Each block has notes: a Bloom filter that knows which words are in it, and never misses one. A search for a word reads 32 bytes of notes for each block, and skips the block if the word isn't there. In a block with the word, it looks at the few hundred sentences first, and then only at the columns that the word can be in.
+- **Most of it is never read.** 60,000 lines are a block. Each block has notes: a Bloom filter that knows which words are in it, and never misses one. A search for a word reads 32 bytes of notes for each block, and skips the block if the word isn't there. The notes also know how ids begin, for a search such as `5b8ef*`. In a block with the word, it looks at the few hundred sentences first, and then only at the columns that the word can be in.
 - **Counting is cheaper than reading.** A block knows how many lines have which status, service or level, so these counts need no lines at all.
 - **A crash loses nothing.** A request goes into a log on the disk before the sender hears "yes". Once a second the log is put on the disk for good, so only a power cut can take the last second. [`crash.py`](../bench/crash.py) kills the program over and over while lines pour in, and looks for every single one.
 - **A request goes in whole or not at all.** That is also so when it is killed in the middle, or when the disk is full.
@@ -19,10 +19,11 @@ One program takes in the lines, keeps them, finds them again, and draws the page
 | `days/2026-12-31/03.saw` | The blocks of a day, one after another. They never change once they are written |
 | `logs/03-17.log` | The newest lines, as they came in, until they become a block |
 | `follow` | How far each `--follow` file was read |
+| `syslog-zones.json` | In which time zone the hosts are whose syslog doesn't say it |
 | `settings.json` | Your keys, your alerts and your saved searches |
 | `lock` | Shows that the folder is in use |
 
-A table in memory becomes a block when it has 65,000 lines, or 128 MB of requests, or after an hour. With few lines, a table that gets nothing for a minute also becomes one, if it has 10,000 lines.
+A table in memory becomes a block when it has 60,000 lines, or 128 MB of requests, or after an hour. With few lines, a table that gets nothing for a minute also becomes one, if it has 10,000 lines.
 
 ## Where to start in the code
 

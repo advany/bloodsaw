@@ -7,7 +7,7 @@ image = tempfile.mktemp(prefix='full-', suffix='.dmg', dir=os.environ.get('TMP_I
 subprocess.run(['hdiutil', 'create', '-quiet', '-size', '160m', '-fs', 'APFS', '-volname', 'bloodsaw-full', image], check=True)
 subprocess.run(['hdiutil', 'attach', '-quiet', '-nobrowse', '-mountpoint', mount, image], check=True)
 def start():
-    p = subprocess.Popen([bin, '--data', mount + '/data', '--port', str(port), '--free-space', '0'], env={**os.environ, 'BLOODSAW_KEY': KEY}, stdout=subprocess.DEVNULL)
+    p = subprocess.Popen([bin, '--data', mount + '/data', '--port', str(port), '--free-space', '0'], env={**os.environ, 'BLOODSAW_KEY': KEY, 'BLOODSAW_SEND_KEY': 'off'}, stdout=subprocess.DEVNULL)
     for _ in range(200):
         try: urllib.request.urlopen(f'http://127.0.0.1:{port}/health'); return p
         except OSError: time.sleep(.05)

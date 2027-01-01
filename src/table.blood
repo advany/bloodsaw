@@ -180,6 +180,15 @@ pub fn Column.write(c: Column, row: u64, mut out: std.bytes.Bytes) -> u8 {
 @inline
 pub fn Table.has(t: Table, col: u64) -> bool { t.cols[col].codes.len() == t.ts.len() && t.cols[col].codes[t.ts.len() - 1] != 0 }
 
+/// Whether the newest line has this text in a column.
+pub fn Table.says(t: Table, col: u64, text: [u8]) -> bool {
+    if !t.has(col) { return false }
+    if !t.cols[col].split { return std.bytes.eq(t.cols[col].dict.entry(t.cols[col].codes[t.ts.len() - 1].to_u64())[1..], text) }
+    let out = std.bytes.Bytes.new()
+    let _ = t.cols[col].write(t.ts.len() - 1, mut out)
+    std.bytes.eq(out, text)
+}
+
 /// The text of a field of the newest line, or nothing.
 pub fn Table.text(t: Table, col: u64) -> str {
     let out = std.bytes.Bytes.new()

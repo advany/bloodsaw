@@ -167,6 +167,7 @@ priv fn Reader.advance(mut r: Reader) fails { SearchError } {
         r.at += 1
         let key = plain_text(word)
         if key.len() == 0 { fail SearchError { why: "There is a colon without a field in front of it" } }
+        if key != "*" && (word.contains(STAR) || word.contains(ONE)) { fail SearchError { why: "The name of a field can't have a star: $key" } }
         r.next = .Term { key, named: true, value: r.value(key)? }
         return
     }
@@ -296,7 +297,6 @@ priv fn condition(key: str, value: Raw) -> Expr fails { SearchError } {
         if seq.len() == 0 { fail SearchError { why: "pattern: needs at least one word" } }
         return .Whole(move seq)
     }
-    if key.contains("*") || key.contains("?") { fail SearchError { why: "The name of a field can't have a star: $key" } }
     if key == "index" { fail SearchError { why: "Bloodsaw has no indexes, so index: means nothing here" } }
     let attribute = key.starts_with("@")
     if attribute && key.len() == 1 { fail SearchError { why: "The @ needs the name of an attribute behind it" } }
@@ -357,27 +357,11 @@ priv fn words(place: Scope, value: Raw) -> Expr fails { SearchError } {
             if seq.len() == 0 { fail SearchError { why: "There is no word in \"$s\". A search finds words, not signs" } }
         }
         .Bare(b) => {
-            let text = plain_text(b)
             if b.len() == 1 && b[0] == STAR { return .All }
-            // Two stars go over the ends of words, one stays within a word.
-            let part: Vec<u8> = []
-            let i: u64 = 0
-            while i <= b.len() {
-                if i < b.len() && !(b[i] == STAR && i + 1 < b.len() && b[i + 1] == STAR) {
-                    part.push(b[i])
-                    i += 1
-                    continue
-                }
-                let open = i < b.len()
-                if open { part.push(STAR) }
-                push_patterns(mut seq, part)
-                part.clear()
-                if !open { break }
-                while i < b.len() && b[i] == STAR { i += 1 }
-                seq.push(.Gap)
-                part.push(STAR)
-            }
-            if !seq.any({ p => !(p is .Gap) }) { fail SearchError { why: "There is no word in $text. A search finds words, not signs" } }
+            seq = pieces_in(b, false)
+            if !seq.any({ p => !(p is .Gap) }) { fail SearchError { why: "There is no word in ${plain_text(b)}. A search finds words, not signs" } }
+            // A question mark is one sign between two words, as in Datadog, or one letter in a word.
+            if b.contains(ONE) { return .Or([.Text { place, seq }, .Text { place, seq: pieces_in(b, true) }]) }
         }
         .Range(_) => fail SearchError { why: "A range needs a field, as in @http.status_code:[400 TO 499]" }
         .Group => fail SearchError { why: "Something is missing" }
@@ -385,11 +369,35 @@ priv fn words(place: Scope, value: Raw) -> Expr fails { SearchError } {
     .Text { place, seq }
 }
 
+/// The words of a pattern. Two stars go over the ends of words, one stays within a word. `letters` says what a question mark
+/// is: a letter, or something between two words.
+priv fn pieces_in(b: Vec<u8>, letters: bool) -> Vec<Piece> {
+    let seq: Vec<Piece> = []
+    let part: Vec<u8> = []
+    let i: u64 = 0
+    while i <= b.len() {
+        if i < b.len() && !(b[i] == STAR && i + 1 < b.len() && b[i + 1] == STAR) {
+            part.push(b[i])
+            i += 1
+            continue
+        }
+        let open = i < b.len()
+        if open { part.push(STAR) }
+        push_patterns(mut seq, part, letters)
+        part.clear()
+        if !open { break }
+        while i < b.len() && b[i] == STAR { i += 1 }
+        seq.push(.Gap)
+        part.push(STAR)
+    }
+    seq
+}
+
 /// Cuts a pattern in patterns of words. A star belongs to the word that it touches.
-priv fn push_patterns(mut seq: Vec<Piece>, b: [u8]) {
+priv fn push_patterns(mut seq: Vec<Piece>, b: [u8], letters: bool) {
     // With letters in the place of the stars, the pattern is cut as a line would be.
     let shape: Vec<u8> = []
-    for c in b { shape.push(if c == STAR { 'x' } else if c == ONE { ' ' } else { c }) }
+    for c in b { shape.push(if c == STAR || c == ONE && letters { 'x' } else if c == ONE { ' ' } else { c }) }
     let at: u64 = 0
     while next_word(shape, at) is .Some(w) {
         at = w.to
@@ -402,7 +410,7 @@ priv fn push_patterns(mut seq: Vec<Piece>, b: [u8]) {
 }
 
 priv fn has_star(b: [u8]) -> bool {
-    for c in b { if c == STAR { return true } }
+    for c in b { if c == STAR || c == ONE { return true } }
     false
 }
 
@@ -598,11 +606,13 @@ test "searches as people type them" {
 test "stars, escapes and signs" {
     assert shown("web*") == "<~web*>" && shown("*NET-work*") == "<~*net ~work*>"
     assert shown("waiting**time") == "<~waiting* .. ~*time>" && shown("waiting\\ un*") == "<waiting ~un*>"
-    assert shown("hello-world") == "<hello world>" && shown("hello?world") == "<hello world>"
+    assert shown("hello-world") == "<hello world>" && shown("hello?world") == "(<hello world> | <~hello?world>)"
     assert shown("@http.url:/api\\-v1/*") == "@http.url!~/api-v1/*" && shown("@my_attribute:hello\\:world") == "@my_attribute!=hello:world"
     assert shown("@http.url_details.path:\"/api/v1/test\"") == "@http.url_details.path!=/api/v1/test" && shown("@a:\"*b*\"") == "@a!=*b*"
     assert shown("@a:hello?world") == "@a!~hello?world" && shown("status:ERR") == "status=error" && shown("status:warning") == "status=warn"
     assert shown("CIDR(@network.client.ip, 13.0.0.0/8, 2001:db8::/32)") == "@network.client.ipin 2 nets"
+    // Signs in the name of a field.
+    assert shown("@my\\ field\\:a\\*:5") == "@my field:a*!=5"
     assert shown("pattern:\"GET * took *\"") == "whole<get * took *>"
     assert shown("source:vpc NOT(CIDR(@a,13.0.0.0/8))") == "(source=vpc & !@ain 1 nets)"
 }

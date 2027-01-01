@@ -37,6 +37,8 @@ pub struct Draft {
     priv status: str = ""
     priv said: str = ""
     priv timed: bool = false
+    /// What the line itself said about its service, its source and its host: a bit for each.
+    priv own: u8 = 0
     /// The line says it to the second, and the sender may know better.
     priv coarse: bool = false
     /// Whether the text may say when it was written, because nothing else does.
@@ -62,6 +64,7 @@ pub fn Draft.start(mut d: Draft, mut t: Table) {
     d.status = ""
     d.said = ""
     d.timed = false
+    d.own = 0
     d.coarse = false
     d.more.clear()
 }
@@ -108,26 +111,54 @@ pub fn Draft.any_field(mut d: Draft, mut t: Table, name: [u8], mut p: std.json.P
 /// How bad the sender thinks the line is. What the line itself says goes before that.
 pub fn Draft.sender_status(mut d: Draft, s: str) { d.said = s.clone() }
 
-/// A field that every line can have, such as the service. The first one counts.
-pub fn Draft.fixed(d: Draft, mut t: Table, col: u64, text: [u8]) {
-    let _ = d.now
-    if text.len() > 0 && !t.has(col) { t.put(col, TAG_STR, text) }
+/// What a sender says about a line: its service, its source or its host. If the line itself says something else, that counts,
+/// and this stays as `@sender.service`.
+pub fn Draft.fixed(mut d: Draft, mut t: Table, col: u64, text: [u8]) {
+    if text.len() == 0 || t.says(col, text) { return }
+    if !t.has(col) {
+        t.put(col, TAG_STR, text)
+        return
+    }
+    let name = t.cols[col].key.clone()
+    d.sender_field(mut t, name, text)
 }
 
-pub fn Draft.trace_id(mut d: Draft, mut t: Table, text: [u8]) {
-    if text.len() == 0 { return }
+priv fn Draft.sender_field(mut d: Draft, mut t: Table, name: str, text: [u8]) {
+    let path = std.mem.take(mut d.path)
+    d.field(mut t, "sender.$name", TAG_STR, text)
+    d.path = path
+}
+
+pub fn Draft.trace_id(mut d: Draft, mut t: Table, text: [u8]) { if !d.is_trace(mut t, text) { d.sender_field(mut t, "trace_id", text) } }
+
+pub fn Draft.span_id(mut d: Draft, mut t: Table, text: [u8]) { if !d.is_span(mut t, text) { d.sender_field(mut t, "span_id", text) } }
+
+/// Takes this as the trace of the line, unless it has another one already.
+priv fn Draft.is_trace(mut d: Draft, mut t: Table, text: [u8]) -> bool {
+    if text.len() == 0 { return true }
     d.trace = t.column(d.trace, "trace_id")
-    if !t.has(d.trace) { t.put(d.trace, TAG_STR, text) }
+    if t.has(d.trace) { return t.says(d.trace, text) }
+    t.put(d.trace, TAG_STR, text)
+    true
 }
 
-pub fn Draft.span_id(mut d: Draft, mut t: Table, text: [u8]) {
-    if text.len() == 0 { return }
+priv fn Draft.is_span(mut d: Draft, mut t: Table, text: [u8]) -> bool {
+    if text.len() == 0 { return true }
     d.span = t.column(d.span, "span_id")
-    if !t.has(d.span) { t.put(d.span, TAG_STR, text) }
+    if t.has(d.span) { return t.says(d.span, text) }
+    t.put(d.span, TAG_STR, text)
+    true
 }
 
 /// Tags as Datadog writes them: `env:prod,team:web,urgent`.
 pub fn Draft.tags(mut d: Draft, mut t: Table, text: [u8]) {
+    let n: u64 = 0
+    for c in text { if c == ',' { n += 1 } }
+    // With very many of them, all values of a name are gathered first. A list that grows one by one would take room for
+    // every step.
+    let names: Vec<str> = []
+    let lists: Map<str, Vec<str>> = Map.new()
+    let known: Set<str> = Set.new()
     let at: u64 = 0
     while at < text.len() {
         let end = std.bytes.find_byte(text, at, text.len(), ',')
@@ -135,20 +166,76 @@ pub fn Draft.tags(mut d: Draft, mut t: Table, text: [u8]) {
         at = end + 1
         if tag.len() == 0 { continue }
         let colon = std.bytes.find_byte(tag, 0, tag.len(), ':')
-        if colon == tag.len() || colon == 0 { d.tag(mut t, "tags", tag) } else { d.tag(mut t, tag[..colon], tag[colon + 1..]) }
+        let named = colon < tag.len() && colon > 0
+        if n < 40 {
+            if named { d.tag(mut t, tag[..colon], tag[colon + 1..]) } else { d.tag(mut t, "tags", tag) }
+            continue
+        }
+        if !known.insert(std.text.from_utf8_lossy(tag)) { continue }
+        let own = named && !is_taken(tag[..colon])
+        if named && !own && column_of(tag[..colon]) != NO_COLUMN && !t.has(column_of(tag[..colon])) {
+            d.tag(mut t, tag[..colon], tag[colon + 1..])
+            continue
+        }
+        let name = if own { std.text.from_utf8_lossy(tag[..colon]) } else { "tags" }
+        let value = std.text.from_utf8_lossy(if own { tag[colon + 1..] } else { tag })
+        if lists.get_view(name) is .None {
+            // There is room for so many names, and no more.
+            if t.cols.len() + names.len() + 1 >= MAX_COLUMNS && name != "tags" && t.find(name) is .None {
+                name = "tags"
+                value = std.text.from_utf8_lossy(tag)
+            }
+            if lists.get_view(name) is .None { names.push(name.clone()) }
+        }
+        let _ = lists.update_or_insert(name, { => [value.clone()] }, { mut l => l.push(value.clone()) })
     }
+    for name in names { d.tag_list(mut t, name, lists.lookup(name) ?? []) }
+}
+
+const TAKEN: [str; 7] = ["service", "source", "host", "status", "message", "trace_id", "span_id"]
+
+/// Whether a name means something else already, so that it can't be that of a tag.
+priv fn is_taken(name: [u8]) -> bool {
+    if name.len() == 0 || name[0] == '@' { return true }
+    for x in TAKEN { if std.bytes.eq(name, x) { return true } }
+    false
+}
+
+/// The column of a tag that every line can have.
+priv fn column_of(name: [u8]) -> u64 { if std.bytes.eq(name, "service") { COL_SERVICE } else if std.bytes.eq(name, "source") { COL_SOURCE } else if std.bytes.eq(name, "host") { COL_HOST } else { NO_COLUMN } }
+
+/// A tag with many values.
+priv fn Draft.tag_list(mut d: Draft, mut t: Table, name: str, values: Vec<str>) {
+    if values.len() == 0 { return }
+    d.tag(mut t, name, values[0])
+    if values.len() == 1 { return }
+    let at = t.column(d.prev, name)
+    let out = std.bytes.Bytes.new()
+    let had = std.bytes.Bytes.new()
+    let tag = t.cols[at].write(t.ts.len() - 1, mut had)
+    if tag == TAG_JSON { out.push_bytes(had.view_range(0, had.len() - 1)) } else {
+        out.push_byte('[')
+        std.json.push_str_bytes(mut out, had)
+    }
+    for v in values.view_of()[1..] {
+        out.push_byte(',')
+        std.json.push_str(mut out, v)
+    }
+    out.push_byte(']')
+    t.put(at, TAG_JSON, out)
 }
 
 /// One tag. If the line has it already with another value, it gets both.
 pub fn Draft.tag(mut d: Draft, mut t: Table, key: [u8], value: [u8]) {
     let name: [u8] = key
     // Names that mean something else already.
-    let col: u64 = if std.bytes.eq(name, "service") { COL_SERVICE } else if std.bytes.eq(name, "source") { COL_SOURCE } else if std.bytes.eq(name, "host") { COL_HOST } else { NO_COLUMN }
+    let col = column_of(name)
     if col != NO_COLUMN && !t.has(col) {
         t.put(col, TAG_STR, value)
         return
     }
-    if col != NO_COLUMN || std.bytes.eq(name, "status") || std.bytes.eq(name, "message") || std.bytes.eq(name, "trace_id") || std.bytes.eq(name, "span_id") || name.len() == 0 || name[0] == '@' {
+    // The same goes for new names, when there are too many already.
+    if is_taken(name) || t.cols.len() >= MAX_COLUMNS && !std.bytes.eq(name, "tags") && t.find(std.text.from_utf8_lossy(name)) is .None {
         let whole = name.to_vec()
         whole.push(':')
         whole.push_bytes(value)
@@ -344,20 +431,28 @@ priv fn Draft.known(mut d: Draft, mut t: Table, role: Role, tag: u8, text: [u8])
         }
         .Service | .Source | .Host => {
             let at = if role == .Service { COL_SERVICE } else if role == .Source { COL_SOURCE } else { COL_HOST }
+            let bit: u8 = if role == .Service { 1 } else if role == .Source { 2 } else { 4 }
             if tag != TAG_STR || text.len() == 0 { return false }
+            // Of two names for the same, the first one counts. The other one stays a field.
+            if d.own & bit != 0 { return t.says(at, text) }
+            d.own = d.own | bit
+            if t.has(at) && !t.says(at, text) {
+                let (name, was) = (t.cols[at].key.clone(), t.text(at))
+                d.sender_field(mut t, name, was)
+            }
             t.put(at, TAG_STR, text)
             true
         }
         .Time => {
-            if d.timed || tag == TAG_JSON || tag == TAG_BOOL { return false }
+            // The day alone, such as a birthday, isn't when the line was written.
+            if d.timed || tag == TAG_JSON || tag == TAG_BOOL || is_day(text) { return false }
             let .Some(ts) = parse_time_in(text, d.now, d.zone) else { return false }
             d.time(mut t, ts)
             d.timed
         }
         .Trace | .Span => {
             if tag == TAG_JSON || tag == TAG_BOOL { return false }
-            if role == .Trace { d.trace_id(mut t, text) } else { d.span_id(mut t, text) }
-            true
+            if role == .Trace { d.is_trace(mut t, text) } else { d.is_span(mut t, text) }
         }
         .Keep => false
     }
@@ -768,4 +863,35 @@ test "tags, and the same one twice" {
     d.message(mut t, "hello")
     d.finish(mut t)
     assert line_text(t, 0) == "env=prod message=hello service=web status=error tags=[\"urgent\",\"service:other\"] team=[\"a\",\"b\"] url=http://x"
+}
+
+test "very many tags at once" {
+    let text = std.text.join(["a:${i % 9_000},service:s$i,c$i:1,x$i" for i in 0..10_000u64], ",")
+    let t = Table.new()
+    let d = Draft { now: 5 }
+    d.start(mut t)
+    d.tags(mut t, text)
+    d.finish(mut t)
+    assert t.size < 4_000_000 && t.cols.len() <= MAX_COLUMNS + 1
+    let all = line_text(t, 0)
+    for part in ["\"8999\"", "service=s0", "\"service:s9999\"", "\"x9999\"", "c0=1"] { assert all.contains(part) }
+    assert all.contains("\"c9999:1\"") || all.contains("c9999=1")
+}
+
+test "two names for the same, and what the sender says" {
+    assert line_text(make("{\"service\":\"a\",\"service.name\":\"b\",\"trace_id\":\"t\",\"dd\":{\"trace_id\":\"u\",\"span_id\":\"s\"},\"host\":\"h\",\"hostname\":\"h\",\"msg\":\"x\"}"), 0) == "@dd.trace_id=u @service.name=b host=h message=x service=a span_id=s status=info trace_id=t"
+    for first in [true, false] {
+        let t = Table.new()
+        let d = Draft { now: 5 }
+        d.start(mut t)
+        if first { d.fixed(mut t, COL_HOST, "agent-1") }
+        d.message(mut t, "{\"host\":\"example.com\",\"service\":\"web\",\"msg\":\"x\"}")
+        if !first { d.fixed(mut t, COL_HOST, "agent-1") }
+        d.fixed(mut t, COL_SERVICE, "web")
+        d.finish(mut t)
+        assert line_text(t, 0) == "@sender.host=agent-1 host=example.com message=x service=web status=info"
+    }
+    // A day is no time.
+    let day = make("{\"date\":\"2026-12-01\",\"msg\":\"x\"}")
+    assert line_text(day, 0) == "@date=2026-12-01 message=x status=info" && day.ts[0] == 1_798_711_872_000_000_000
 }

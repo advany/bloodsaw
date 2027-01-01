@@ -36,7 +36,8 @@ const HELP: str = "Bloodsaw keeps the logs of your servers, and finds things in 
   --version
 
 Set BLOODSAW_KEY to choose the key to the page yourself, and BLOODSAW_SEND_KEY to the key that
-senders have to use, such as the Datadog API key that your agents already have.
+senders have to use, such as the Datadog API key that your agents already have. With
+BLOODSAW_SEND_KEY=off they need none.
 "
 
 pub struct Options {
@@ -150,7 +151,7 @@ pub fn main() -> u8 {
             SearchError { why } => complain("$why.")
             Bad { why } => complain("$why.")
             NoAnswer { why } => complain("$why.")
-            Busy { dir } => complain("Another Bloodsaw is using the folder $dir. Stop that one first, choose another folder with --data, or send the file to it: curl --data-binary @FILE http://localhost:$PORT/lines")
+            Busy { dir } => complain("Another Bloodsaw is using the folder $dir. Stop that one first, choose another folder with --data, or send the file to it, as the page Set up shows.")
             Foreign { dir } => complain("The lines in the folder $dir are from another version of Bloodsaw, which writes them in another way. Use that version for them, or choose another folder with --data.")
             std.sys.IoError { path, kind } => complain(if kind is .Other { code } && (code == 48 || code == 98) { "Something else is using that port. Choose another one with --port." } else { "$path: ${std.text.show(kind)}" })
             _ => complain("The server could not start.")
@@ -219,10 +220,11 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks, Volume, http.Cl
     defer std.sys.Fs.close_quiet(move guard)
     provide { Store.Disk(o.data.clone()), Desk.Disk(o.data.clone()) } {
         for (name, which) in [("BLOODSAW_KEY", true), ("BLOODSAW_SEND_KEY", false)] {
-            if std.sys.Env.var(name) is .Some(key) && key.len() > 0 { change_desk({ mut s => if which { s.key = key.clone() } else { s.send_key = key.clone() } })? }
+            if std.sys.Env.var(name) is .Some(key) && key.len() > 0 { change_desk({ mut s => if which { s.key = key.clone() } else { s.send_key = if key == "off" { "" } else { key.clone() } } })? }
         }
-        // Everybody can reach an open server, so then senders need a key.
-        if o.public_ && Desk.read().send_key.len() == 0 {
+        // Without a key, everybody who can reach this server could fill it. Nobody can see from here whether that is the
+        // whole world, because another server can stand in front.
+        if Desk.read().send_key.len() == 0 && (std.sys.Env.var("BLOODSAW_SEND_KEY") ?? "") != "off" {
             let key = "send_${random_name(32)}"
             change_desk({ mut s => s.send_key = key.clone() })?
         }
@@ -260,7 +262,7 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks, Volume, http.Cl
             // The second watches the alerts, and may have to wait for a webhook.
             let crew = fork {
                 std.tasks.run_workers(doors + 3 + o.follow.len(), { i =>
-                    if i == 0 { look_after(stop, o) } else if i == 1 { watch(stop) } else if i == 2 { if o.syslog > 0 { take_syslog(stop, o.public_, o.syslog.to_u16()) } } else if i < 3 + o.follow.len() {
+                    if i == 0 { look_after(stop, o) } else if i == 1 { watch(stop) } else if i == 2 { if o.syslog > 0 { take_syslog(stop, o.public_, o.syslog.to_u16(), o.data) } } else if i < 3 + o.follow.len() {
                         follow_file(stop, o.data, o.follow[i - 3], about_files(o, last_name(o.follow[i - 3])))
                     } else { let _: Option<()> = try hold_door(listener, how, stop) }
                 })

@@ -5,6 +5,9 @@ namespace bloodsaw
 /// How often the searches are done, in seconds.
 pub const EVERY: u64 = 10
 
+/// How many webhooks are called at the same time, so that one that hangs doesn't hold up the others.
+const AT_ONCE: u64 = 16
+
 /// How many lines fit an alert now.
 priv fn Alert.count(a: Alert, now: i64) -> Option<u64> needs { Store, std.sys.Fs, std.tasks.Tasks } {
     let filter: Option<Expr> = try parse_search(a.query)
@@ -15,46 +18,55 @@ priv fn Alert.count(a: Alert, now: i64) -> Option<u64> needs { Store, std.sys.Fs
 
 /// Looks at every alert, and tells the webhooks what changed.
 pub fn check_alerts(now: i64) needs { Store, Desk, std.sys.Fs, std.tasks.Tasks, http.Client } {
-    for a in Desk.read().alerts {
+    let s = Desk.read()
+    let news: Vec<(Alert, u64)> = []
+    for a in s.alerts {
         if a.paused { continue }
         let n = a.count(now) ?? continue
         let on = n > a.more_than
-        let news = a.clone()
+        let next = a.clone()
         if on != (a.since > 0) {
-            news.since = if on { now / 1_000_000 } else { 0 }
-            // If nobody heard of the beginning, nobody has to hear of the end.
-            news.untold = if on { "alert" } else if a.untold == "alert" { "" } else { "recovered" }
+            next.since = if on { now / 1_000_000 } else { 0 }
+            if on { next.began = next.since }
+            // If nobody heard of the beginning yet, one message tells both.
+            next.untold = if on { "alert" } else if a.untold == "alert" || a.untold == "missed" { "missed" } else { "recovered" }
         }
-        if news.untold.len() > 0 {
-            match try call_webhook(news, news.untold, n, now, Desk.read().home) {
-                .Ok(_) => {
-                    news.untold = ""
-                    news.trouble = ""
-                }
-                .Err(e) => news.trouble = e.why.clone()
-            }
-        }
-        if news == a { continue }
-        change_desk({ mut s => for i in 0..s.alerts.len() { if s.alerts[i].id == news.id {
-            s.alerts[i].since = news.since
-            s.alerts[i].untold = news.untold.clone()
-            s.alerts[i].trouble = news.trouble.clone()
-        } } }) ?? ()
+        if next.untold.len() > 0 || next != a { news.push((next, n)) }
     }
+    if news.len() == 0 { return }
+    let told = std.tasks.for_n_bounded(news.len(), AT_ONCE, { i =>
+        let (a, n) = news[i].clone()
+        if a.untold.len() > 0 { match try call_webhook(a, a.untold, n, now, s.home) {
+            .Ok(_) => {
+                a.untold = ""
+                a.trouble = ""
+            }
+            .Err(e) => a.trouble = e.why.clone()
+        } }
+        a
+    })
+    change_desk({ mut s => for news in told { for i in 0..s.alerts.len() { if s.alerts[i].id == news.id {
+        s.alerts[i].since = news.since
+        s.alerts[i].began = news.began
+        s.alerts[i].untold = news.untold.clone()
+        s.alerts[i].trouble = news.trouble.clone()
+    } } } }) ?? ()
 }
 
 /// What a webhook hears. Slack and Mattermost show `text`, Discord shows `content`, and programs read the rest.
 priv fn webhook_body(a: Alert, what: str, n: u64, now: i64, home: str) -> str {
     let minutes = if a.minutes == 1 { "a minute" } else { "${a.minutes} minutes" }
     let link = if home.len() > 0 { "$home/?q=${encode(a.query)}&from=${now / 1_000_000 - a.minutes.to_i64() * 60_000}&to=${now / 1_000_000}" } else { "" }
+    let began = show_time(a.began * 1_000_000)
     let text = match what {
         "recovered" => "${a.name} is over: ${with_commas(n)} lines in $minutes, and the limit is ${with_commas(a.more_than)}."
+        "missed" => "${a.name} went off at ${began[..10]} ${began[11..16]} UTC and is over again. This message couldn't be delivered before. Now there are ${with_commas(n)} lines in $minutes, and the limit is ${with_commas(a.more_than)}."
         "test" => "This is how ${a.name} will sound. Right now there are ${with_commas(n)} lines in $minutes, and the limit is ${with_commas(a.more_than)}."
         _ => "${a.name}: ${with_commas(n)} lines in $minutes, and the limit is ${with_commas(a.more_than)}."
     }
     if link.len() > 0 { text.push(" $link") }
     let said = std.json.encode(text)
-    "{\"text\":$said,\"content\":$said,\"status\":\"$what\",\"alert\":{\"id\":${a.id},\"name\":${std.json.encode(a.name)},\"query\":${std.json.encode(a.query)},\"more_than\":${a.more_than},\"minutes\":${a.minutes}},\"count\":$n,\"at\":\"${show_time(now)}\",\"link\":${std.json.encode(link)}}"
+    "{\"text\":$said,\"content\":$said,\"status\":\"${if what == "missed" { "recovered" } else { what }}\",\"alert\":{\"id\":${a.id},\"name\":${std.json.encode(a.name)},\"query\":${std.json.encode(a.query)},\"more_than\":${a.more_than},\"minutes\":${a.minutes}},\"count\":$n,\"at\":\"${show_time(now)}\",\"link\":${std.json.encode(link)}}"
 }
 
 priv fn call_webhook(a: Alert, what: str, n: u64, now: i64, home: str) needs { http.Client } fails { Bad } {
@@ -153,6 +165,17 @@ test "an alert goes off once, and is over once" {
             check_alerts(now + 360 * SECOND)
             check_alerts(now + 370 * SECOND)
             assert Desk.read().alerts[0].since == 0 && http.ClientStubCtrl.request_count() == 2
+            // Nobody answers until it is over. Then one message tells all of it.
+            http.ClientStubCtrl.on_post("/down", 500, "no")
+            change_desk({ mut s => s.alerts[0].webhook = "https://hooks.example.com/down" })?
+            for _ in 0..3u64 { let _ = Store.add("ERROR it broke again", Delivery { kind: KIND_DATADOG, now: now + 400 * SECOND }) ?? 0 }
+            check_alerts(now + 401 * SECOND)
+            assert Desk.read().alerts[0].untold == "alert" && Desk.read().alerts[0].trouble != ""
+            check_alerts(now + 800 * SECOND)
+            assert Desk.read().alerts[0].untold == "missed" && Desk.read().alerts[0].since == 0
+            change_desk({ mut s => s.alerts[0].webhook = hook.clone() })?
+            check_alerts(now + 810 * SECOND)
+            assert Desk.read().alerts[0].untold == "" && Desk.read().alerts[0].trouble == ""
         }
     }
 }

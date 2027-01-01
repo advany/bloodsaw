@@ -66,7 +66,14 @@ pub fn read_delivery(mut t: Table, body: [u8], d: Delivery) fails { Refused } {
             KIND_LOKI_JSON => read_loki_json(mut t, mut line, b)?
             KIND_LOKI => read_loki(mut t, mut line, b)?
             KIND_SPLUNK => read_splunk(mut t, mut line, b, d.extra)?
-            KIND_SPLUNK_RAW | KIND_LINES => read_lines(mut t, mut line, b, d.extra)?
+            KIND_SPLUNK_RAW => {
+                only_params(d.extra, ["host", "source", "sourcetype", "index", "channel", "service", "time_field", "zone", "token"])?
+                read_lines(mut t, mut line, b, d.extra, d.kind)?
+            }
+            KIND_LINES => {
+                only_params(d.extra, ["service", "hostname", "host", "ddsource", "source", "ddtags", "tags", "file", "time_field", "zone", "dd-api-key"])?
+                read_lines(mut t, mut line, b, d.extra, d.kind)?
+            }
             KIND_SYSLOG => read_syslog(mut t, mut line, b, d.extra)?
             _ => fail wrong("Nobody knows this kind of request")
         }
@@ -90,6 +97,18 @@ priv fn zone_param(extra: str) -> i64 fails { Refused } {
     parse_zone(if zone.starts_with(" ") { "+${zone[1..]}" } else { zone }) ?? fail wrong("zone is written as +01:00, and not as $zone")
 }
 
+/// Only these names may be in the address. A spelling mistake shouldn't be lost without a word.
+priv fn only_params(extra: str, known: [str]) fails { Refused } {
+    let at: u64 = 0
+    while at < extra.len() {
+        let p = std.url.next_param(extra, mut at) catch {
+            NotFound {} => break
+            _ => fail wrong("The address has a % without two digits behind it")
+        }
+        if !is_one_of(known, p.key) { fail wrong("Bloodsaw doesn't know ${p.key} in this address. It knows ${std.text.join([k.clone() for k in known], ", ")}") }
+    }
+}
+
 /// A parameter in the address.
 priv fn param(extra: str, key: str) -> str { if extra.len() == 0 { "" } else { std.url.query_param(extra, key) ?? "" } }
 
@@ -101,7 +120,7 @@ priv fn read_datadog(mut t: Table, mut line: Draft, b: [u8], extra: str) fails {
     let s = std.bytes.trim_ascii(b)
     if s.len() == 0 { return }
     if s[0] != '{' && s[0] != '[' {
-        read_lines(mut t, mut line, b, extra)?
+        read_lines(mut t, mut line, b, extra, KIND_DATADOG)?
         return
     }
     let p = std.json.Pull.new(s)
@@ -165,14 +184,18 @@ priv fn said_in_address(mut t: Table, mut line: Draft, extra: str) {
 pub fn is_packed(b: [u8]) -> bool { b.len() > 4 && (b[0] == 0x1f && b[1] == 0x8b || b[0] == 0x28 && b[1] == 0xb5 && b[2] == 0x2f && b[3] == 0xfd || b[0] == 'P' && b[1] == 'K' && b[2] == 3 || b[0] == 'B' && b[1] == 'Z' && b[2] == 'h' && b[3] >= '1' && b[3] <= '9' && b[4] == '1' || b[0] == 0xfd && b[1] == '7' && b[2] == 'z' && b[3] == 'X') }
 
 /// One line of a file after another. A line without a time has that of the line before, so a stack trace stays together.
-priv fn read_lines(mut t: Table, mut line: Draft, b: [u8], extra: str) fails { Refused } {
+priv fn read_lines(mut t: Table, mut line: Draft, b: [u8], extra: str, kind: u8) fails { Refused } {
     let service = param(extra, "service")
+    let splunk = kind == KIND_SPLUNK_RAW
     let source = param(extra, "ddsource")
     let host = param(extra, "hostname")
     let tags = param(extra, "ddtags")
     let file = param(extra, "file")
-    if source.len() == 0 { source = param(extra, "sourcetype") }
+    let from_splunk = if splunk { param(extra, "source") } else { "" }
+    let index = if splunk { param(extra, "index") } else { "" }
+    if source.len() == 0 { source = param(extra, if splunk { "sourcetype" } else { "source" }) }
     if host.len() == 0 { host = param(extra, "host") }
+    if tags.len() == 0 { tags = param(extra, "tags") }
     line.look_for_time = true
     let field = param(extra, "time_field")
     if field.len() > 0 { line.time_field = if field.starts_with("@") { field.clone() } else { "@$field" } }
@@ -194,6 +217,8 @@ priv fn read_lines(mut t: Table, mut line: Draft, b: [u8], extra: str) fails { R
         line.fixed(mut t, COL_HOST, host)
         if tags.len() > 0 { line.tags(mut t, tags) }
         if file.len() > 0 { line.tag(mut t, "filename", file) }
+        if from_splunk.len() > 0 { line.field(mut t, "splunk.source", TAG_STR, from_splunk) }
+        if index.len() > 0 { line.field(mut t, "splunk.index", TAG_STR, index) }
         if line.has_time() {
             last = t.ts[t.ts.len() - 1]
             // Those that came before the first time get that one too.
@@ -317,7 +342,14 @@ priv fn read_otlp_json(mut t: Table, mut line: Draft, b: [u8]) fails { std.json.
         let about: Option<std.json.Cursor> = if r.opt_field("resource")? is .Some(x) { x.opt_field("attributes")? } else { .None }
         let .Some(scopes) = r.opt_field("scopeLogs")? else { continue }
         while scopes.next_elem()? is .Some(s) {
-            let scope = if s.opt_field("scope")? is .Some(x) { if x.opt_field("name")? is .Some(n) { n.as_str()? } else { "" } } else { "" }
+            let scope = ""
+            let version = ""
+            let scope_says: Option<std.json.Cursor> = .None
+            if s.opt_field("scope")? is .Some(x) {
+                if x.opt_field("name")? is .Some(n) { scope = n.as_str()? }
+                if x.opt_field("version")? is .Some(n) { version = n.as_str()? }
+                scope_says = x.opt_field("attributes")?
+            }
             let .Some(records) = s.opt_field("logRecords")? else { continue }
             while records.next_elem()? is .Some(rec) {
                 begin(mut t, mut line)?
@@ -327,9 +359,10 @@ priv fn read_otlp_json(mut t: Table, mut line: Draft, b: [u8]) fails { std.json.
                     if rec.opt_field(key)? is .Some(x) {
                         let raw = std.bytes.trim_ascii(x.raw()?)
                         when = time_of_digits(if raw.len() > 2 && raw[0] == '"' { raw[1..raw.len() - 1] } else { raw })
+                        // When the line was written is sure. When somebody saw it may be later.
+                        if when is .Some(ts) { if key == "timeUnixNano" { line.time(mut t, ts) } else { line.sender_time(mut t, ts) } }
                     }
                 }
-                if when is .Some(ts) { line.sender_time(mut t, ts) }
                 if rec.opt_field("body")? is .Some(body) {
                     if body.opt_field("stringValue")? is .Some(x) { line.message(mut t, x.as_str()?) } else if body.opt_field("kvlistValue")? is .Some(x) {
                         if x.opt_field("values")? is .Some(list) { otlp_pairs(mut t, mut line, list, false)? }
@@ -344,10 +377,16 @@ priv fn read_otlp_json(mut t: Table, mut line: Draft, b: [u8]) fails { std.json.
                 if level.len() > 0 { line.sure_status(level) } else if text.len() > 0 { line.sure_status(status_of(text)) }
                 if about is .Some(list) { otlp_pairs(mut t, mut line, list, true)? }
                 if rec.opt_field("attributes")? is .Some(list) { otlp_pairs(mut t, mut line, list, false)? }
+                if scope_says is .Some(list) {
+                    let e = list
+                    while e.next_elem()? is .Some(pair) { if pair.opt_field("value")? is .Some(v) { otlp_value(mut t, mut line, std.bytes.of_str("otel.scope.${pair.field("key")?.as_str()?}"), v, false)? } }
+                }
+                if rec.opt_field("droppedAttributesCount")? is .Some(x) && x.kind()? is .Number && x.as_u64()? > 0 { line.field(mut t, "otel.dropped_attributes_count", TAG_NUM, "${x.as_u64()?}") }
                 if rec.opt_field("traceId")? is .Some(x) { line.trace_id(mut t, x.as_str()?) }
                 if rec.opt_field("spanId")? is .Some(x) { line.span_id(mut t, x.as_str()?) }
                 if rec.opt_field("eventName")? is .Some(x) { let name = x.as_str()?; if name.len() > 0 { line.field(mut t, "event.name", TAG_STR, name) } }
                 if scope.len() > 0 { line.field(mut t, "otel.scope.name", TAG_STR, scope) }
+                if version.len() > 0 { line.field(mut t, "otel.scope.version", TAG_STR, version) }
                 line.finish(mut t)
             }
         }
@@ -519,13 +558,13 @@ priv fn read_otlp(mut t: Table, mut line: Draft, b: [u8]) fails { Refused } {
         i = r.from
         while next_wire(b, mut i, r.to)? is .Some(s) {
             if s.no != 2 { continue }
-            let scope = ""
+            // The name, the version and the attributes of the scope.
+            let scope: Vec<Wire> = []
             let k = s.from
             while next_wire(b, mut k, s.to)? is .Some(x) {
-                if x.no == 1 {
-                    let q = x.from
-                    while next_wire(b, mut q, x.to)? is .Some(y) { if y.no == 1 { scope = std.text.from_utf8_lossy(b[y.from..y.to]) } }
-                }
+                if x.no != 1 { continue }
+                let q = x.from
+                while next_wire(b, mut q, x.to)? is .Some(y) { scope.push(y) }
             }
             k = s.from
             while next_wire(b, mut k, s.to)? is .Some(x) { if x.no == 2 { otlp_record(mut t, mut line, b, x, about, scope)? } }
@@ -533,7 +572,7 @@ priv fn read_otlp(mut t: Table, mut line: Draft, b: [u8]) fails { Refused } {
     }
 }
 
-priv fn otlp_record(mut t: Table, mut line: Draft, b: [u8], r: Wire, about: Vec<Wire>, scope: str) fails { Refused } {
+priv fn otlp_record(mut t: Table, mut line: Draft, b: [u8], r: Wire, about: Vec<Wire>, scope: Vec<Wire>) fails { Refused } {
     begin(mut t, mut line)?
     let level = ""
     let said = ""
@@ -543,7 +582,8 @@ priv fn otlp_record(mut t: Table, mut line: Draft, b: [u8], r: Wire, about: Vec<
     while next_wire(b, mut at, r.to)? is .Some(w) {
         match w.no {
             1 => if w.x > 0 {
-                line.sender_time(mut t, w.x.to_i64())
+                // When the line was written is sure. When somebody saw it may be later.
+                line.time(mut t, w.x.to_i64())
                 seen = w.x
             }
             2 => level = otlp_level(w.x)
@@ -562,6 +602,7 @@ priv fn otlp_record(mut t: Table, mut line: Draft, b: [u8], r: Wire, about: Vec<
                 }
             }
             6 => wire_pair(mut t, mut line, "", b, w.from, w.to, false, 0)?
+            7 => if w.x > 0 { line.field(mut t, "otel.dropped_attributes_count", TAG_NUM, "${w.x}") }
             9 => if w.to > w.from { line.trace_id(mut t, std.enc.hex_str(b[w.from..w.to])) }
             10 => if w.to > w.from { line.span_id(mut t, std.enc.hex_str(b[w.from..w.to])) }
             11 => if seen == 0 && w.x > 0 { line.sender_time(mut t, w.x.to_i64()) }
@@ -571,7 +612,11 @@ priv fn otlp_record(mut t: Table, mut line: Draft, b: [u8], r: Wire, about: Vec<
     }
     if level.len() > 0 { line.sure_status(level) } else if said.len() > 0 { line.sure_status(status_of(said)) }
     for w in about { wire_pair(mut t, mut line, "", b, w.from, w.to, true, 0)? }
-    if scope.len() > 0 { line.field(mut t, "otel.scope.name", TAG_STR, scope) }
+    for w in scope {
+        if w.no == 1 && w.to > w.from { line.field(mut t, "otel.scope.name", TAG_STR, clean_text(b[w.from..w.to], mut scratch)) }
+        if w.no == 2 && w.to > w.from { line.field(mut t, "otel.scope.version", TAG_STR, clean_text(b[w.from..w.to], mut scratch)) }
+        if w.no == 3 { wire_pair(mut t, mut line, "otel.scope", b, w.from, w.to, false, 0)? }
+    }
     line.finish(mut t)
 }
 
@@ -759,23 +804,28 @@ priv fn read_splunk(mut t: Table, mut line: Draft, b: [u8], extra: str) fails { 
                 p.read_null()?
                 continue
             }
-            if known == 1 {
+            if known == 1 && (kind is .Number || kind is .Str) {
                 let raw = p.read_raw()?
                 let v = std.bytes.trim_ascii(raw)
                 if v.len() > 2 && v[0] == '"' { v = v[1..v.len() - 1] }
-                if time_of_digits(v) is .Some(ts) { line.sender_time(mut t, ts) }
+                if time_of_digits(v) is .Some(ts) { line.sender_time(mut t, ts) } else { line.field(mut t, "splunk.time", TAG_STR, v) }
             } else if known == 6 {
                 has = true
                 if kind is .Str { line.message(mut t, p.read_str_bytes(mut text)?) } else if kind is .Object { splunk_event(mut t, mut line, mut p)? } else { line.message(mut t, p.read_raw()?) }
-            } else if known == 7 && kind is .Object { line.object(mut t, mut p, 0)? } else if known >= 2 && known <= 5 && kind is .Str {
-                let v = p.read_str_bytes(mut text)?
+            } else if known == 7 && kind is .Object { line.object(mut t, mut p, 0)? } else if known >= 2 && known <= 5 && (kind is .Str || kind is .Number) {
+                let raw: [u8] = if kind is .Str { p.read_str_bytes(mut text)? } else { p.read_raw()? }
+                let v = std.bytes.trim_ascii(raw)
                 match known {
                     2 => line.fixed(mut t, COL_HOST, v)
                     3 => line.field(mut t, "splunk.source", TAG_STR, v)
                     4 => line.fixed(mut t, COL_SOURCE, v)
                     _ => line.field(mut t, "splunk.index", TAG_STR, v)
                 }
-            } else { p.skip_value()? }
+            } else {
+                // Splunk leaves out what it doesn't know. Here it is a field.
+                let own = name.to_vec()
+                line.any_field(mut t, own, mut p)?
+            }
         }
         if !has { fail Refused { status: 400, why: "Event field is required" } }
         line.fixed(mut t, COL_SOURCE, param(extra, "sourcetype"))
@@ -804,35 +854,30 @@ priv fn splunk_event(mut t: Table, mut line: Draft, mut p: std.json.Pull) fails 
 
 const FACILITIES: [str; 24] = ["kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp", "ntp", "audit", "alert", "clock", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"]
 
-/// `zone` in the address is that of the server when the messages came.
+/// `zone` in the address is that of the senders, for messages that don't name theirs. See `listen.blood`.
 priv fn read_syslog(mut t: Table, mut line: Draft, b: [u8], extra: str) fails { Refused } {
     line.zone = zone_param(extra)?
     let scratch: Vec<u8> = []
-    let late = some_are_late(b, line.now, line.zone)
     let at: u64 = 0
     while at < b.len() {
         let len = read_len(b, mut at)
         let end = std.num.min(at + len, b.len())
         begin(mut t, mut line)?
-        syslog_line(mut t, mut line, clean_text(std.bytes.trim_ascii_end(b[at..end]), mut scratch), late)
+        syslog_line(mut t, mut line, clean_text(std.bytes.trim_ascii_end(b[at..end]), mut scratch))
         line.finish(mut t)
         at = end
     }
 }
 
-/// Whether some of these messages are surely late, because a sender kept them for a while. Then the others that look late are
-/// so too, and not from another time zone.
-priv fn some_are_late(b: [u8], now: i64, zone: i64) -> bool {
-    let at: u64 = 0
-    while at < b.len() {
-        let len = read_len(b, mut at)
-        let end = std.num.min(at + len, b.len())
-        let s = b[at..end]
-        at = end
-        let (_, from) = priority(s)
-        if from < s.len() && time_at(s, from, now) is .Some(f) && !f.zoned && f.ts - zone < now - 300 * SECOND && zone_apart(f.ts - zone - now) is .None { return true }
-    }
-    false
+/// When an old message (RFC 3164) was written, as if its clock were that of UTC, and its host. Nothing if it is another kind
+/// of message, or names its time zone.
+pub fn old_message(s: [u8], now: i64) -> Option<(i64, [u8])> from { s } {
+    let (_, from) = priority(s)
+    if from >= s.len() || from + 1 < s.len() && s[from] == '1' && s[from + 1] == ' ' { return .None }
+    let .Some(f) = time_at(s, from, now) else { return .None }
+    if f.zoned { return .None }
+    let at = std.num.min(f.end + 1, s.len())
+    .Some((f.ts, s[at..std.bytes.find_byte(s, at, s.len(), ' ')]))
 }
 
 /// The number between `<` and `>`, and where the message goes on after it.
@@ -853,7 +898,7 @@ priv fn syslog_word(s: [u8], mut at: u64) -> [u8] from { s } {
 
 /// `<34>1 2003-10-11T22:14:15.003Z host app 12 ID47 [x@1 a="b"] text` (RFC 5424), or `<34>Oct 11 22:14:15 host app[12]: text`
 /// (RFC 3164) and what programs make of that.
-priv fn syslog_line(mut t: Table, mut line: Draft, s: [u8], late: bool) {
+priv fn syslog_line(mut t: Table, mut line: Draft, s: [u8]) {
     let (pri, at) = priority(s)
     if pri is .Some(p) {
         line.sender_status("${p % 8}")
@@ -876,12 +921,7 @@ priv fn syslog_line(mut t: Table, mut line: Draft, s: [u8], late: bool) {
         return
     }
     if at < s.len() && time_at(s, at, line.now) is .Some(f) {
-        let ts = f.ts
-        if !f.zoned {
-            ts = ts - line.zone
-            if (ts > line.now || !late) && zone_apart(ts - line.now) is .Some(off) { ts = ts - off }
-        }
-        line.sender_time(mut t, ts)
+        line.sender_time(mut t, if f.zoned { f.ts } else { f.ts - line.zone })
         at = f.end
         if at < s.len() && s[at] == ' ' { at += 1 }
         // A host, unless the name of the program comes at once.
@@ -943,7 +983,7 @@ priv fn lines_from(kind: u8, body: [u8], extra: str) -> Vec<str> {
 
 test "what the Datadog Agent sends" {
     let body = "[{\"message\":\"GET / 200\",\"status\":\"info\",\"timestamp\":1798711000123,\"hostname\":\"h1\",\"service\":\"web\",\"ddsource\":\"nginx\",\"ddtags\":\"env:prod,filename:a.log\"},{\"message\":\"{\\\"level\\\":\\\"error\\\",\\\"msg\\\":\\\"x\\\",\\\"service\\\":\\\"inner\\\"}\",\"status\":\"info\",\"service\":\"web\"}]"
-    assert lines_from(KIND_DATADOG, body, "") == ["env=prod filename=a.log host=h1 message=GET / 200 service=web source=nginx status=info", "@level=error message=x service=inner status=error"]
+    assert lines_from(KIND_DATADOG, body, "") == ["env=prod filename=a.log host=h1 message=GET / 200 service=web source=nginx status=info", "@level=error @sender.service=web message=x service=inner status=error"]
     assert lines_from(KIND_DATADOG, "{}", "") == [] && lines_from(KIND_DATADOG, "[]", "") == [] && lines_from(KIND_DATADOG, "", "") == []
     assert lines_from(KIND_DATADOG, "{\"message\":\"a\",\"x\":{\"y\":1}}\n{\"message\":\"b\"}", "ddsource=curl&service=s&ddtags=env%3Adev") == ["@x.y=1# env=dev message=a service=s source=curl status=info", "env=dev message=b service=s source=curl status=info"]
     assert lines_from(KIND_DATADOG, "plain ERROR text\nand more", "service=s") == ["message=plain ERROR text service=s status=error", "message=and more service=s status=info"]
@@ -978,20 +1018,25 @@ priv fn times_from(messages: Vec<str>, zone: str) -> str {
     if r is .Err(_) { "none" } else { std.text.join([show_time(ts).replace("2026-12-31T", "").replace(".000Z", "") for ts in t.ts], " ") }
 }
 
-test "old messages of syslog, from other time zones" {
+test "old messages of syslog take the zone that comes with them" {
     let here = "%2B01%3A00"
-    assert times_from(["<34>1 2026-12-31T08:11:12Z h a - - - x", "<34>2026-12-31T08:11:12-01:00 h a: x"], here) == "08:11:12 09:11:12"
-    // From here, from London, New York and India, and from servers in UTC.
-    for (clock, zone, want) in [("11:11:10", true, "10:11:10"), ("10:11:10", true, "10:11:10"), ("05:11:10", true, "10:11:10"), ("15:41:10", true, "10:11:10"), ("11:11:10", false, "10:11:10"), ("05:11:10", false, "10:11:10")] { assert times_from(["<34>Dec 31 $clock h a: x"], if zone { here } else { "" }) == want }
-    // Late, and one among others that are.
-    assert times_from(["<34>Dec 31 09:50:00 h a: x"], here) == "08:50:00" && times_from(["<34>Dec 31 10:11:10 h a: x", "<34>Dec 31 10:20:00 h a: x"], here) == "09:11:10 09:20:00"
+    assert times_from(["<34>1 2026-12-31T08:11:12Z h a - - - x", "<34>2026-12-31T08:11:12-01:00 h a: x", "<34>Dec 31 08:11:12 UTC h a: x"], here) == "08:11:12 09:11:12 08:11:12"
+    assert times_from(["<34>Dec 31 11:11:10 h a: x", "<34>Dec 31 10:50:00 h a: x"], here) == "10:11:10 09:50:00" && times_from(["<34>Dec 31 10:11:10 h a: x"], "") == "10:11:10"
     assert times_from(["<34>Dec 31 10:11:10 h a: x"], "CET") == "none"
+    let now: i64 = 1_798_711_872_000_000_000
+    let .Some(x) = old_message("<34>Dec 31 10:11:10 web-1 a: x", now) else { return }
+    assert x.0 == now - 2 * SECOND && std.bytes.eq(x.1, "web-1")
+    for none in ["<34>1 2026-12-31T08:11:12Z h a - - - x", "<34>2026-12-31T08:11:12-01:00 h a: x", "<34>", "", "x", "<34>1", "hello Dec 31 10:11:10"] { assert old_message(none, now) is .None }
+    assert old_message("<34>Dec 31 10:11:10", now) is .Some(_)
 }
 
 test "files with times in another zone, and packed files" {
     let t = Table.new()
     read_delivery(mut t, "2026-12-31 11:00:00 one\n2026-12-31T11:00:00+02:00 two\n{\"time\":\"2026-12-31 12:00:00\",\"msg\":\"three\"}", Delivery { kind: KIND_LINES, now: 1_798_711_872_000_000_000, extra: "zone=+01:00" })?
     assert [show_time(ts) for ts in t.ts] == ["2026-12-31T10:00:00.000Z", "2026-12-31T09:00:00.000Z", "2026-12-31T11:00:00.000Z"]
+    // A name that nobody knows, and those of Splunk.
+    assert lines_from(KIND_LINES, "x", "service=a&servise=b")[0].starts_with("400: Bloodsaw doesn't know servise") && lines_from(KIND_LINES, "x", "service=a&host=h&tags=b:c&source=s") == ["b=c host=h message=x service=a source=s status=info"]
+    assert lines_from(KIND_SPLUNK_RAW, "x", "index=main&source=/a.log&sourcetype=st&host=h") == ["@splunk.index=main @splunk.source=/a.log host=h message=x source=st status=info"]
     assert lines_from(KIND_LINES, [0x1f, 0x8b, 8, 0, 0, 0], "")[0].starts_with("400") && lines_from(KIND_LINES, "BZh is no file", "").len() == 1
 }
 
@@ -1008,6 +1053,8 @@ test "numbers that are none" {
 test "OpenTelemetry's JSON" {
     let body = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}},{\"key\":\"deployment.environment\",\"value\":{\"stringValue\":\"prod\"}},{\"key\":\"process.pid\",\"value\":{\"intValue\":\"42\"}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"lib\"},\"logRecords\":[{\"timeUnixNano\":\"1798711000000000001\",\"severityNumber\":17,\"severityText\":\"Error\",\"body\":{\"stringValue\":\"boom\"},\"attributes\":[{\"key\":\"a\",\"value\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"x\"},{\"intValue\":\"1\"}]}}},{\"key\":\"o\",\"value\":{\"kvlistValue\":{\"values\":[{\"key\":\"p\",\"value\":{\"boolValue\":true}}]}}}],\"traceId\":\"5b8e\",\"spanId\":\"ee\"}]}]}]}"
     assert lines_from(KIND_OTLP_JSON, body, "") == ["@a=[\"x\",1] @o.p=true @otel.scope.name=lib @process.pid=42# env=prod message=boom service=api span_id=ee status=error trace_id=5b8e"]
+    let scoped = "{\"resourceLogs\":[{\"scopeLogs\":[{\"scope\":{\"name\":\"lib\",\"version\":\"2\",\"attributes\":[{\"key\":\"k\",\"value\":{\"stringValue\":\"v\"}}]},\"logRecords\":[{\"timeUnixNano\":\"1798711000000000000\",\"droppedAttributesCount\":3,\"body\":{\"stringValue\":\"x\"},\"attributes\":[{\"key\":\"time\",\"value\":{\"stringValue\":\"2026-12-01T00:00:00Z\"}}]}]}]}]}"
+    assert lines_from(KIND_OTLP_JSON, scoped, "") == ["@otel.dropped_attributes_count=3# @otel.scope.k=v @otel.scope.name=lib @otel.scope.version=2 @time=2026-12-01T00:00:00Z message=x status=info"]
     assert lines_from(KIND_OTLP_JSON, "{\"resourceSpans\":[]}", "")[0] == "400: Bloodsaw takes logs, and no traces or metrics" && lines_from(KIND_OTLP_JSON, "{}", "") == []
 }
 
@@ -1055,11 +1102,13 @@ test "OpenTelemetry's Protobuf, and Loki's" {
     when.push_u64_le(1_798_711_000_000_000_001)
     let number: Vec<u8> = [16, 13]
     let pair = join_bytes([wire(1, "n"), wire(2, [24, 5])])
-    let rec = join_bytes([when, number, wire(5, wire(1, "hello")), wire(6, pair), wire(9, [0xab, 0xcd])])
+    let rec = join_bytes([when.clone(), number, wire(5, wire(1, "hello")), wire(6, pair), wire(9, [0xab, 0xcd])])
     let service = join_bytes([wire(1, "service.name"), wire(2, wire(1, "api"))])
     let body = wire(1, join_bytes([wire(1, wire(1, service)), wire(2, join_bytes([wire(1, wire(1, "lib")), wire(2, rec)]))]))
     assert lines_from(KIND_OTLP, body, "") == ["@n=5# @otel.scope.name=lib message=hello service=api status=warn trace_id=abcd"]
     assert lines_from(KIND_OTLP, body[..body.len() - 3], "")[0].starts_with("400")
+    let scope = join_bytes([wire(1, "lib"), wire(2, "2"), wire(3, join_bytes([wire(1, "k"), wire(2, wire(1, "v"))]))])
+    assert lines_from(KIND_OTLP, wire(1, wire(2, join_bytes([wire(1, scope), wire(2, join_bytes([when, wire(5, wire(1, "x")), [56, 3]]))]))), "") == ["@otel.dropped_attributes_count=3# @otel.scope.k=v @otel.scope.name=lib @otel.scope.version=2 message=x status=info"]
 
     // Values in values, and one that goes too far.
     for (n, good) in [(90u64, true), (120, false)] {
@@ -1086,6 +1135,7 @@ test "Elasticsearch, Splunk and syslog" {
     assert lines_from(KIND_BULK, "{\"message\":\n", "")[0].starts_with("400")
     assert lines_from(KIND_SPLUNK, "{\"time\":1798711000.5,\"host\":\"h\",\"sourcetype\":\"st\",\"event\":\"text\",\"fields\":{\"a\":\"b\"}}{\"event\":{\"message\":\"m\",\"n\":1}}", "") == ["@a=b host=h message=text source=st status=info", "@n=1# message=m status=info"]
     assert lines_from(KIND_SPLUNK, "{\"event\":{\"line\":{\"level\":\"warn\",\"msg\":\"x\"},\"tag\":\"box\"}}", "") == ["@level=warn @tag=box message=x status=warn"]
+    assert lines_from(KIND_SPLUNK, "{\"event\":\"x\",\"host\":5,\"other\":{\"a\":1},\"time\":\"soon\",\"index\":[1]}", "") == ["@index=[1] @other.a=1# @splunk.time=soon host=5 message=x status=info"]
     assert lines_from(KIND_SPLUNK, "{\"time\":1}", "")[0] == "400: Event field is required"
 
     let body: Vec<u8> = []

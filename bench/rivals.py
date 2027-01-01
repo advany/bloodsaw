@@ -100,7 +100,7 @@ JSON_QUESTIONS = ['Kinds of events', 'Kinds of events, with how many different p
 
 class Bloodsaw:
     port, path, folder = 7781, '/lines', 'lines'
-    def start(s, program, data, home): return [program, '--data', home, '--port', str(s.port), '--keep', '0'] + [], {'BLOODSAW_KEY': 'k'}
+    def start(s, program, data, home): return [program, '--data', home, '--port', str(s.port), '--keep', '0'] + [], {'BLOODSAW_KEY': 'k', 'BLOODSAW_SEND_KEY': 'off'}
     def ready(s): return request(s.port, 'GET', '/health')[0] == 200
     def begin(s, data): s.path = '/lines?time_field=time_us' if data == 'bluesky' else '/lines'
     def count(s): return ask_json(s.port, 'GET', '/api/status', headers={'Authorization': 'Bearer k'})['lines']

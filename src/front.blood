@@ -65,6 +65,16 @@ priv fn own_address(req: http.Request) -> str {
     "$proto://$host"
 }
 
+/// Whether another website made a browser send this. With HTTPS browsers say so themselves, and without it they still name the
+/// website that a request comes from.
+priv fn is_from_elsewhere(req: http.Request) -> bool {
+    if req.header("sec-fetch-site") is .Some(site) { return site != "same-origin" }
+    let origin = req.header("origin") ?? return false
+    let cut: Option<u64> = try origin.find("://")
+    let from = if cut is .Some(i) { origin[i + 3..].clone() } else { origin.clone() }
+    from != (req.header("host") ?? "") && from != (req.header("x-forwarded-host") ?? "")
+}
+
 priv fn open_door(req: http.Request) -> http.Response needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } {
     let path = std.text.from_utf8_lossy(req.path())
     let method = req.method()
@@ -83,13 +93,17 @@ priv fn open_door(req: http.Request) -> http.Response needs { Store, Desk, std.s
         if program { return errors(401, "This needs your key as a bearer token, or as DD-APPLICATION-KEY. It is on the page Set up") }
         return see_other("/login?next=${encode(if ask.query.len() > 0 { "$path?${ask.query}" } else { path })}")
     }
-    // Another website can't press buttons here: browsers say where a request comes from.
-    if method != .Get && !has_key && (req.header("sec-fetch-site") ?? "same-origin") != "same-origin" { return errors(403, "This request comes from another website") }
+    // Another website can't press buttons here.
+    if method != .Get && !has_key && is_from_elsewhere(req) { return errors(403, ELSEWHERE) }
     if path == "/mcp" { return mcp_answer(req, ask) }
     if path.starts_with("/api/") { return api_answer(req, ask) }
-    if path != "/" && path != "/patterns" && path != "/alerts" && path != "/setup" { return http.Response.status(404) }
+    if !is_one_of(PAGES, path) { return http.Response.status(404) }
     page()
 }
+
+const ELSEWHERE: str = "This request comes from another website. If a proxy stands in front of Bloodsaw, it has to pass on the header Host"
+
+const PAGES: [str; 4] = ["/", "/patterns", "/alerts", "/setup"]
 
 pub fn see_other(to: str) -> http.Response { http.Response.empty(303).with_header("Location", to) }
 
@@ -132,10 +146,18 @@ priv fn cookie_ok(req: http.Request, key: str) -> bool {
     false
 }
 
+/// Whether an address is a page of this server. Browsers take tabs out of addresses, and `\` for `/`, so only the pages that
+/// there are count.
+priv fn is_own_page(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c <= ' ' || c >= 127 || c == '\\' { return false } }
+    let cut: Option<u64> = try s.find("?")
+    is_one_of(PAGES, if cut is .Some(i) { s[..i].clone() } else { s.clone() })
+}
+
 priv fn login(req: http.Request, ask: Ask, key: str) -> http.Response needs { Desk } {
     let next = ask.get("next")
-    // Only ever go on to a page of this server.
-    if !next.starts_with("/") || next.starts_with("//") || next.contains("\\") { next = "/" }
+    if !is_own_page(next) { next = "/" }
     let given = if ask.post { std.url.query_param(std.text.from_utf8_lossy(req.body_bytes()), "key") ?? "" } else { ask.get("key") }
     if given.len() == 0 || !std.crypto.ct_eq(given.trim(), key) {
         let wrong = given.len() > 0
@@ -201,7 +223,7 @@ priv fn take(req: http.Request, kind: u8, path: str) -> http.Response needs { St
     let want = Desk.read().send_key
     if want.len() > 0 && !std.crypto.ct_eq(sent_key(req, path), want) { return refused(kind, Refused { status: 403, why: "This key isn't the one that Bloodsaw takes lines with. It is on the page Set up" }) }
     // Without a key, any website that somebody here visits could write lines. Browsers say when that happens.
-    if want.len() == 0 && (req.header("sec-fetch-site") ?? "") == "cross-site" { return refused(kind, Refused { status: 403, why: "This request comes from another website" }) }
+    if want.len() == 0 && is_from_elsewhere(req) { return refused(kind, Refused { status: 403, why: ELSEWHERE }) }
     let .Some(packed) = packing(req) else { return refused(kind, Refused { status: 415, why: "Bloodsaw unpacks gzip, zstd, snappy and deflate, and not ${req.header("content-encoding") ?? ""}" }) }
     // Loki's Protobuf is always packed with snappy, and doesn't say so.
     if kind == KIND_LOKI && packed == PACKED_NONE { packed = PACKED_SNAPPY }
@@ -278,4 +300,8 @@ priv fn elastic_says(path: str, req: http.Request) -> Option<str> {
     // There are no templates, policies and pipelines here, and none are needed.
     for x in ["/_ilm", "/_index_template", "/_component_template", "/_template", "/_ingest", "/_nodes", "/_cluster", "/_data_stream", "/_xpack", "/_alias", "/_cat", "/_security"] { if p.starts_with(x) { return .Some("{\"acknowledged\":true}") } }
     .None
+}
+
+test "only own pages after the key" {
+    for (s, own) in [("/", true), ("/?q=a%20b&range=1h", true), ("/setup", true), ("/\t/evil.example", false), ("//evil.example", false), ("/\\evil.example", false), ("https://evil.example", false), ("/api/status", false), ("", false), ("/?q=a b", false)] { assert is_own_page(s) == own }
 }

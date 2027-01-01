@@ -9,7 +9,7 @@ Searches are written as in Datadog, so the ones that you have still work. This p
 | `"connection refused"` | The two words right behind each other |
 | `timeout OR refused` | One of them. Brackets put things together: `(timeout OR refused) checkout` |
 | `-debug`, `NOT debug` | Not this |
-| `time*`, `*out`, `t?meout` | A star for any letters, a question mark for one |
+| `time*`, `*out`, `t?meout` | A star for any letters, a question mark for one letter, or for one sign between two words |
 | `service:checkout` | A field. Also `status`, `host`, `source`, `trace_id`, and your own tags, such as `env:prod` |
 | `@http.status_code:500` | A field that your program wrote in JSON has an `@` |
 | `@http.status_code:>=500` | `>`, `>=`, `<` and `<=` |

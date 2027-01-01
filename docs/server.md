@@ -45,7 +45,7 @@ Bloodsaw only listens to its own machine, on port 7700. With [Caddy](https://cad
 caddy reverse-proxy --from logs.yourcompany.com --to localhost:7700
 ```
 
-Now open `https://logs.yourcompany.com/login?key=key_…` with your key. If the program in front runs on another machine, or your servers send their lines without one, start Bloodsaw with `--public`.
+Now open `https://logs.yourcompany.com/login?key=key_…` with your key. nginx needs `proxy_set_header Host $host;` and `proxy_set_header X-Forwarded-Proto $scheme;` for that. If the program in front runs on another machine, or your servers send their lines without one, start Bloodsaw with `--public`.
 
 ## The two keys
 
@@ -54,7 +54,7 @@ Now open `https://logs.yourcompany.com/login?key=key_…` with your key. If the 
 | `key_` | Your key. It reads everything, so keep it secret | The page, the API and your agent |
 | `send_` | The key to send lines. It can't read anything | Your servers |
 
-Without `--public`, nobody needs a key to send lines. With it, Bloodsaw makes one the first time. Both are on the page **Set up**. To choose them yourself, set `BLOODSAW_KEY` and `BLOODSAW_SEND_KEY`. The second one can be the Datadog API key that your agents already have, and then you don't have to change that on any server.
+Bloodsaw makes both the first time, prints them when it starts, and has them on the page **Set up**. To choose them yourself, set `BLOODSAW_KEY` and `BLOODSAW_SEND_KEY`. If nobody else can reach it, `BLOODSAW_SEND_KEY=off` lets everything send without a key.
 
 ## Room on the disk
 

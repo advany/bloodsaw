@@ -13,7 +13,9 @@ pub struct Alert {
     pub paused: bool = false
     /// Since when it is going off, in milliseconds since 1970, or 0.
     pub since: i64 = 0
-    /// What still has to be told, because the webhook didn't answer: `alert`, `recovered` or nothing.
+    /// When it went off the last time.
+    pub began: i64 = 0
+    /// What still has to be told, because the webhook didn't answer: `alert`, `recovered`, `missed` for both, or nothing.
     pub untold: str = ""
     /// Why the last call failed, or nothing.
     pub trouble: str = ""

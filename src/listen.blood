@@ -58,8 +58,108 @@ priv fn push_message(mut out: Vec<u8>, m: [u8]) {
     out.push_bytes(s)
 }
 
-/// What is gathered, and since when.
-priv struct Gathered { bytes: Vec<u8> = [], since: u64 = 0 }
+// ---------------------------------------------------------------------------------------------------------
+// Time zones
+
+/// In which time zone each host is whose messages don't say it: seconds east of UTC, or `HERE`. This is kept in a file, so
+/// that messages that were on their way while the server was off get the right time too.
+priv struct Zones {
+    of: Map<str, i64> = Map.new()
+    /// Hosts that seem to be in another zone since a while, and in which.
+    other: Map<str, (i64, i64)> = Map.new()
+    changed: bool = false
+}
+
+/// A host in the same zone as this server, also when the clocks change.
+const HERE: i64 = 1_000_000
+const MOST_HOSTS: u64 = 20_000
+/// Clocks that are wrong by less than this are just wrong.
+const ON_TIME: i64 = 300 * SECOND
+
+@derive(std.Json)
+priv struct HostZone { host: str, zone: i64 }
+
+/// In which zone a message is. `here` is that of this server.
+///
+/// A message that comes at once shows the zone of its host: its clock is ahead of ours by some hours, or some hours and a
+/// half. From then on that is the zone of this host, and a message that comes late isn't mistaken for one from elsewhere.
+@overflow(wrap)
+priv fn Zones.zone_of(mut z: Zones, m: [u8], now: i64, here: i64) -> i64 {
+    let .Some(x) = old_message(m, now) else { return here }
+    let ahead = x.0 - here * SECOND - now
+    // The zone in which it is on time, if there is one.
+    let fits: Option<i64> = if ahead > 0 - ON_TIME && ahead < ON_TIME { .Some(HERE) } else if zone_apart(ahead) is .Some(off) { .Some(here + off / SECOND) } else { .None }
+    let known = z.of.lookup_bytes(x.1)
+    if known is .Some(k) {
+        let zone = if k == HERE { here } else { k }
+        let late = x.0 - zone * SECOND - now
+        if late > 0 - ON_TIME && late < ON_TIME {
+            if z.other.len() > 0 { let _ = z.other.remove(std.text.from_utf8_lossy(x.1)) }
+            return zone
+        }
+        let .Some(f) = fits else { return zone }
+        // From the future, so the clocks there were changed. If it is late for ten minutes on end, by as much every time,
+        // they were changed the other way.
+        let host = std.text.from_utf8_lossy(x.1)
+        if late < 0 {
+            let since: (i64, i64) = z.other.lookup(host) ?? (f, now)
+            if since.0 != f { since = (f, now) }
+            if now - since.1 < 600 * SECOND {
+                z.other.insert(host, since)
+                return zone
+            }
+            let _ = z.other.remove(host)
+        }
+        z.of.insert(host, f)
+        z.changed = true
+        return if f == HERE { here } else { f }
+    }
+    // Late, or with a wrong clock. This doesn't say yet where the host is.
+    let .Some(f) = fits else { return here }
+    if z.of.len() < MOST_HOSTS {
+        z.of.insert(std.text.from_utf8_lossy(x.1), f)
+        z.changed = true
+    }
+    if f == HERE { here } else { f }
+}
+
+priv fn read_zones(path: str) -> Zones needs { std.sys.Fs } {
+    let z = Zones {}
+    let list: Option<Vec<HostZone>> = try std.json.decode<Vec<HostZone>>(std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? []))
+    for x in list ?? [] { z.of.insert(x.host.clone(), x.zone) }
+    z
+}
+
+/// Only zones that aren't this one are worth a note. Without one, a host is here.
+priv fn Zones.save(mut z: Zones, path: str) needs { std.sys.Fs } {
+    if !z.changed { return }
+    z.changed = false
+    let list: Vec<HostZone> = []
+    z.of.for_each({ host, zone => list.push(HostZone { host: host.clone(), zone }) })
+    std.sys.Fs.write_atomic(path, std.json.encode(list)) ?? ()
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Gathering
+
+/// What is gathered, for each time zone, and since when.
+priv struct Gathered { parts: Vec<(i64, Vec<u8>)> = [], since: u64 = 0 }
+
+priv fn Gathered.size(g: Gathered) -> u64 {
+    let n: u64 = 0
+    for p in g.parts { n += p.1.len() }
+    n
+}
+
+priv fn Gathered.add(mut g: Gathered, zone: i64, m: [u8]) {
+    for i in 0..g.parts.len() { if g.parts[i].0 == zone {
+        push_message(mut g.parts[i].1, m)
+        return
+    } }
+    let one: Vec<u8> = []
+    push_message(mut one, m)
+    g.parts.push((zone, move one))
+}
 
 /// Where a part of the messages ends that fits in one request, however short they are.
 priv fn some_messages(b: [u8]) -> u64 {
@@ -74,33 +174,36 @@ priv fn some_messages(b: [u8]) -> u64 {
 
 /// Hands over what was gathered. If the store doesn't take it, it stays here, and the senders over TCP have to wait.
 priv fn Gathered.pass(mut g: Gathered) -> bool needs { Store, std.sys.Clock, std.sys.Stdio } {
-    let from: u64 = 0
-    while from < g.bytes.len() {
-        let end = from + some_messages(g.bytes.view_of()[from..])
-        // Old messages don't say in which time zone they are. Most come from this one.
-        let done = try Store.add(g.bytes.view_range(from, end), Delivery { kind: KIND_SYSLOG, now: std.time.wall_ns(), extra: zone_here() })
-        if done is .Err(e) {
-            if e.status == 503 {
-                g.bytes = g.bytes.view_range(from, g.bytes.len()).to_vec()
-                return false
+    while g.parts.len() > 0 {
+        let k = g.parts.len() - 1
+        let zone = g.parts[k].0
+        let from: u64 = 0
+        while from < g.parts[k].1.len() {
+            let end = from + some_messages(g.parts[k].1.view_of()[from..])
+            let done = try Store.add(g.parts[k].1.view_range(from, end), Delivery { kind: KIND_SYSLOG, now: std.time.wall_ns(), extra: zone_param_of(zone) })
+            if done is .Err(e) {
+                if e.status == 503 {
+                    g.parts[k].1 = g.parts[k].1.view_range(from, g.parts[k].1.len()).to_vec()
+                    return false
+                }
+                // What can't be read now can't be read later either.
+                std.sys.Stdio.eprintln("Some messages of syslog were not taken. ${e.why}")
             }
-            // What can't be read now can't be read later either.
-            std.sys.Stdio.eprintln("Some messages of syslog were not taken. ${e.why}")
+            from = end
         }
-        from = end
+        g.parts.truncate(k)
     }
-    g.bytes.clear()
     true
 }
 
 /// The same, and tries again until it works.
 priv fn Gathered.pass_all(mut g: Gathered, stop: std.sync.Atomic<bool>) needs { Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { while !g.pass() && !stop.load(.Relaxed) { std.tasks.sleep(std.time.millis(500)) ?? return } }
 
-/// The time zone of this server, as an address says it: `zone=%2B01%3A00`.
-priv fn zone_here() -> str needs { std.sys.Clock } {
-    let zone: i64 = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
-    if zone == 0 { "" } else { "zone=${encode(show_zone(zone))}" }
-}
+/// Seconds east of UTC in the time zone of this server, now.
+priv fn zone_here() -> i64 needs { std.sys.Clock } { std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0 }
+
+/// A zone as an address says it: `zone=%2B01%3A00`.
+priv fn zone_param_of(zone: i64) -> str { if zone == 0 { "" } else { "zone=${encode(show_zone(zone))}" } }
 
 /// Seconds east of UTC as `+01:00`.
 priv fn show_zone(s: i64) -> str {
@@ -108,11 +211,14 @@ priv fn show_zone(s: i64) -> str {
     "${if s < 0 { "-" } else { "+" }}${two(minutes / 60)}:${two(minutes % 60)}"
 }
 
-pub fn take_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16) needs { Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    listen_syslog(stop, open, port) catch { e => std.sys.Stdio.eprintln("Syslog on port $port stopped: ${std.text.show(e.kind)}") }
+pub fn take_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16, dir: str) needs { Store, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    listen_syslog(stop, open, port, "$dir/syslog-zones.json") catch { e => std.sys.Stdio.eprintln("Syslog on port $port stopped: ${std.text.show(e.kind)}") }
 }
 
-priv fn listen_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16) needs { Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+/// A connection: what it sent without an end so far, and when it was heard last.
+priv struct Talk { bytes: std.bytes.Bytes = std.bytes.Bytes.new(), heard: u64 = 0 }
+
+priv fn listen_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16, note: str) needs { Store, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let addr = if open { std.sys.SocketAddr.unspecified(port) } else { std.sys.SocketAddr.localhost(port) }
     let udp = std.sys.Net.socket(.V4, .Datagram)?
     defer std.sys.Net.close_quiet(move udp)
@@ -125,58 +231,78 @@ priv fn listen_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16) needs 
     defer std.sys.Poll.close(mut poll) ?? ()
     std.sys.Poll.register_fd(mut poll, udp.borrow(), std.sys.Token { raw: UDP }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register_fd(mut poll, tcp.borrow(), std.sys.Token { raw: TCP }, std.sys.Interest.of(.Readable))?
-    let inbox: Map<i32, std.bytes.Bytes> = Map.new()
+    let inbox: Map<i32, Talk> = Map.new()
     let g = Gathered {}
+    let zones = read_zones(note)
+    let cut: Vec<u8> = []
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let piece = std.bytes.Bytes.with_capacity(70_000)
     while !stop.load(.Relaxed) {
         let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(100_000_000))?
         for ev in ready {
             // Many senders at once can have more to say than should lie here.
-            if g.bytes.len() >= GATHER_BYTES { g.pass_all(stop) }
+            if g.size() >= GATHER_BYTES { g.pass_all(stop) }
+            let here = zone_here()
+            let now = std.time.wall_ns()
             if ev.token.raw == UDP {
                 // Each packet is a message.
                 for _ in 0..2000u64 {
                     piece.clear()
                     let got: Option<std.sys.DatagramInfo> = try std.sys.Net.recv_from(udp, mut piece, 65_536)
                     if got is .None { break }
-                    push_message(mut g.bytes, piece)
+                    g.add(zones.zone_of(piece, now, here), piece)
                 }
             } else if ev.token.raw == TCP {
                 loop {
                     let next: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(tcp)
                     let .Some(client) = move next else { break }
                     if inbox.len() >= MOST_SENDERS {
-                        std.sys.Net.close_quiet(move client)
-                        continue
+                        // The one that was silent for the longest time makes room. It can come back.
+                        let oldest: (i32, u64) = (0, std.u64.MAX)
+                        inbox.for_each({ fd, talk => if talk.heard < oldest.1 { oldest = (fd, talk.heard) } })
+                        if inbox.remove(oldest.0) is .Some(talk) {
+                            if talk.bytes.len() > 0 { g.add(zones.zone_of(talk.bytes, now, here), talk.bytes) }
+                            std.sys.Poll.deregister(mut poll, oldest.0) ?? ()
+                            std.sys.Net.close_quiet(move std.os.from_raw(oldest.0))
+                        }
                     }
                     let fd = std.os.into_raw(move client)
                     std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() + FIRST }, std.sys.Interest.of(.Readable)) ?? ()
-                    inbox.insert(fd, std.bytes.Bytes.new())
+                    inbox.insert(fd, Talk { heard: std.perf.now_ns() })
                 }
             } else {
                 let fd = (ev.token.raw - FIRST).to_i32()
-                let .Some(b) = inbox.remove(fd) else { continue }
+                let .Some(talk) = inbox.remove(fd) else { continue }
                 let f = std.os.from_raw(fd)
-                let got = try std.sys.Net.recv_upto(f, mut b, 262_144)
+                let got = try std.sys.Net.recv_upto(f, mut talk.bytes, 262_144)
                 let over = match got { .Ok(n) => n == 0, .Err(e) => !(e.kind is .WouldBlock) }
-                if over { b.push_byte('\n') }
-                let done = cut_messages(b, mut g.bytes)
-                b.consume(done)
+                if over { talk.bytes.push_byte('\n') }
+                talk.heard = std.perf.now_ns()
+                cut.clear()
+                let done = cut_messages(talk.bytes, mut cut)
+                talk.bytes.consume(done)
+                let at: u64 = 0
+                while at < cut.len() {
+                    let len = read_len(cut, mut at)
+                    let m = cut.view_of()[at..at + len]
+                    g.add(zones.zone_of(m, now, here), m)
+                    at += len
+                }
                 if over {
                     std.sys.Poll.deregister(mut poll, fd) ?? ()
                     std.sys.Net.close_quiet(move f)
                 } else {
                     let _ = std.os.into_raw(move f)
-                    inbox.insert(fd, move b)
+                    inbox.insert(fd, move talk)
                 }
             }
         }
-        if g.bytes.len() == 0 {
+        zones.save(note)
+        if g.size() == 0 {
             g.since = std.perf.now_ns()
             continue
         }
-        if g.bytes.len() >= GATHER_BYTES || std.perf.now_ns() - g.since >= GATHER_NS {
+        if g.size() >= GATHER_BYTES || std.perf.now_ns() - g.since >= GATHER_NS {
             g.pass_all(stop)
             g.since = std.perf.now_ns()
         }
@@ -188,80 +314,126 @@ priv fn listen_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16) needs 
 // ---------------------------------------------------------------------------------------------------------
 // Files that get longer
 
-/// How far a file was read, and which file it was: after a rotation, another one has its name.
+/// How far a file was read, and which file it was: after a rotation, another one has its name. `time` is when it was written
+/// to last, as far as we saw.
 @derive(std.Json)
-priv struct Read { path: str = "", inode: u64 = 0, at: u64 = 0 }
+priv struct Read { path: str = "", inode: u64 = 0, at: u64 = 0, time: i64 = 0 }
 
 priv fn note_path(dir: str, path: str) -> str { "$dir/follow/${std.enc.hex_str(std.hash.blake3(path))[..16]}.json" }
 
+/// Looks like this, four times a second, without anything new. Then a last line without an end counts too.
+const QUIET_LOOKS: u64 = 20
+
 /// Takes the lines that are added to a file. The first time it begins at the end, and after a restart where it was.
-pub fn follow_file(stop: std.sync.Atomic<bool>, dir: str, path: str, about: str) needs { Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn follow_file(stop: std.sync.Atomic<bool>, dir: str, path: str, about: str) needs { Store, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     std.sys.Fs.make_dir_all("$dir/follow") ?? ()
     let note = note_path(dir, path)
     let seen: Option<Read> = try std.json.decode<Read>(std.text.from_utf8_lossy(std.sys.Fs.read(note) ?? []))
     let known = seen is .Some(_)
     let r = Read { path: path.clone() }
     if seen is .Some(x) { r = x.clone() }
+    let looks: u64 = 0
     while !stop.load(.Relaxed) {
-        let more: Option<bool> = try read_on(mut r, known, note, about)
+        let more: Option<bool> = try read_on(mut r, known, note, about, looks >= QUIET_LOOKS)
+        // A file that isn't there yet is read from its beginning.
         known = true
-        if more != .Some(true) { std.tasks.sleep(std.time.millis(250)) ?? return }
+        if more == .Some(true) { looks = 0 } else {
+            looks += 1
+            std.tasks.sleep(std.time.millis(250)) ?? return
+        }
     }
 }
 
-/// Reads what is new, and says whether there may be more at once.
-priv fn read_on(mut r: Read, known: bool, note: str, about: str) -> bool needs { Store, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Refused } {
+/// Reads what is new, and says whether there may be more at once. With `quiet`, nothing came for a while.
+priv fn read_on(mut r: Read, known: bool, note: str, about: str, quiet: bool) -> bool needs { Store, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     let fd = std.sys.Fs.open(r.path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd)?
     if !known {
         r.inode = st.inode
         r.at = st.len
+        r.time = st.modified.ns
         save_note(note, r)?
         return false
     }
-    // Another file has the name now. The end of the old one comes first, wherever that went.
-    if st.inode != r.inode && find_moved(r) is .Some(old) {
-        let was = Read { path: old, inode: r.inode, at: r.at }
-        if read_on(mut was, true, note, about)? || was.at > r.at {
-            r.at = was.at
-            save_note(note, r)?
-            return true
-        }
+    if st.inode == r.inode {
+        // It was emptied.
+        if st.len < r.at { r.at = 0 }
+        return if st.len == r.at { false } else { take_more(fd, mut r, st, note, about, quiet)? }
     }
-    // Then the new one from its beginning. The same goes for one that was emptied.
-    if st.inode != r.inode || st.len < r.at {
+    if r.inode == 0 {
         r.inode = st.inode
-        r.at = 0
+        return take_more(fd, mut r, st, note, about, quiet)?
     }
-    if st.len == r.at { return false }
+    // Another file has the name now. The end of the old one comes first, and then those that came and went since.
+    let others = rotated(r)
+    let after = r.time
+    if others.find_index({ o => o.inode == r.inode }) is .Some(i) {
+        if others[i].len > r.at {
+            let old = std.sys.Fs.open(others[i].path, .Read)?
+            defer std.sys.Fs.close_quiet(move old)
+            return take_more(old, mut r, std.sys.Fs.stat_fd(old)?, note, about, true)?
+        }
+        after = others[i].time
+    } else { std.sys.Stdio.eprintln("${r.path} is a new file, and the one before it is gone or packed. Its last lines may be missing.") }
+    let next: Read = Read { path: r.path.clone(), inode: st.inode, at: 0, time: 0 }
+    // The oldest that is newer than what was read. It only counts if its name says that it had this one's place.
+    for o in others { if o.time > after && o.inode != r.inode && o.inode != st.inode && is_rotation(last_name(o.path), last_name(r.path)) {
+        next = Read { path: r.path.clone(), inode: o.inode, at: 0, time: after }
+        break
+    } }
+    r = next
+    save_note(note, r)?
+    true
+}
+
+/// Takes the next lines of an open file. `all` says that a last line without an end counts too.
+priv fn take_more(fd: std.os.Fd, mut r: Read, st: std.sys.Stat, note: str, about: str, all: bool) -> bool needs { Store, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Refused } {
     let b = std.bytes.Bytes.new()
     let _ = std.sys.Fs.read_at(fd, r.at, 4_000_000, mut b)?
     let end = part_end(b, 0)
     if end == 0 {
-        // A line without an end stays where it is, unless it is very long.
-        if b.len() < 4_000_000 { return false }
+        // A line without an end stays where it is, unless it is very long, or nothing more will come.
+        if b.len() < 4_000_000 && !all { return false }
         end = b.len()
     }
     // Whoever writes this file is on the same machine, so its times are in the same zone.
-    let _ = Store.add(b.view_range(0, end), Delivery { kind: KIND_LINES, now: std.time.wall_ns(), extra: if about.contains("zone=") { about.clone() } else { "$about&${zone_here()}" } })?
+    let _ = Store.add(b.view_range(0, end), Delivery { kind: KIND_LINES, now: std.time.wall_ns(), extra: if about.contains("zone=") || zone_here() == 0 { about.clone() } else { "$about&${zone_param_of(zone_here())}" } })?
     r.at += end
+    r.time = st.modified.ns
     save_note(note, r)?
-    r.at < st.len
+    r.at < st.len || all
 }
 
-/// Where a file went that had this name before: next to it, with a longer name, such as `app.log.1`.
-priv fn find_moved(r: Read) -> Option<str> needs { std.sys.Fs } {
+priv struct Old { path: str, inode: u64, len: u64, time: i64 }
+
+/// The files next to one that may have had its name before, the oldest first: those with such a name, and the one that was
+/// read last, whatever its name is now.
+priv fn rotated(r: Read) -> Vec<Old> needs { std.sys.Fs } {
     let name = last_name(r.path)
     let dir = if r.path.len() > name.len() { r.path[..r.path.len() - name.len()].clone() } else { "." }
+    let out: Vec<Old> = []
     let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
-    for e in list? {
-        if e.name == name || !e.name.starts_with(name) { continue }
+    for e in list ?? [] {
+        if e.name == name { continue }
         let path = std.path.join(dir, e.name)
         let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-        if st is .Some(x) && x.inode == r.inode && x.len > r.at { return .Some(path) }
+        let .Some(x) = st else { continue }
+        if x.kind is .File && (x.inode == r.inode || is_rotation(e.name, name)) { out.push(Old { path, inode: x.inode, len: x.len, time: x.modified.ns }) }
     }
-    .None
+    out.sort_by { a, b => a.time.cmp(b.time).then(a.path.cmp(b.path)) }
+    out
+}
+
+/// Whether a file had the name of another one before: `app.log.1`, `app.log-20270101` and `app.1.log` for `app.log`.
+priv fn is_rotation(file: str, name: str) -> bool {
+    let cut = name.rfind(".") ?? name.len()
+    let (stem, end) = (name[..cut].clone(), name[cut..].clone())
+    let middle = if file.starts_with(name) { file[name.len()..].clone() } else if end.len() > 0 && file.len() > name.len() && file.starts_with(stem) && file.ends_with(end) { file[stem.len()..file.len() - end.len()].clone() } else { "" }
+    let digits = false
+    let b: [u8] = middle
+    for c in b { if c >= '0' && c <= '9' { digits = true } else if c != '.' && c != '-' && c != '_' && c != ':' && c != 'T' && c != 'Z' { return false } }
+    digits && !(b[0] >= '0' && b[0] <= '9')
 }
 
 priv fn save_note(note: str, r: Read) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(note, std.json.encode(r))? }
@@ -294,14 +466,54 @@ test "more messages than fit in one request" {
         defer std.test.TempDir.close_quiet(move tmp)
         provide { Store.Disk(tmp.path().clone()) } {
             let g = Gathered {}
-            for i in 0..130_000u64 { push_message(mut g.bytes, "<1>$i") }
-            assert g.pass() && g.bytes.len() == 0 && Store.totals().lines == 130_000
+            for i in 0..130_000u64 { g.add(if i % 3 == 0 { 3600 } else { 0 }, "<1>$i") }
+            assert g.parts.len() == 2 && g.pass() && g.size() == 0 && Store.totals().lines == 130_000
         }
     }
 }
 
+test "the time zones of senders" {
+    let now: i64 = 1_798_711_872_000_000_000
+    let z = Zones {}
+    let here: i64 = 3600
+    // From here, from London, from New York and from India, all on time, and then late.
+    for (host, hours) in [("here", 1i64), ("london", 0), ("ny", -5)] { assert z.zone_of(say(host, hours, 2), now, here) == hours * 3600 }
+    for (host, hours) in [("here", 1i64), ("london", 0), ("ny", -5)] { for late in [1800i64, 3600, 7200, 4000, 200] { assert z.zone_of(say(host, hours, late), now, here) == hours * 3600 } }
+    // One with a clock that is ten minutes slow is taken as one from here, and doesn't change the others.
+    assert z.zone_of(say("slow", 1, 600), now, here) == here && z.zone_of(say("london", 0, 1), now, here) == 0
+    // One that came late first, and then on time.
+    assert z.zone_of(say("new", 1, 5400), now, here) == here - 5400 && z.zone_of(say("new", 1, 1), now, here) == here
+    // The clocks in New York go forward, and back again: that shows after ten minutes.
+    assert z.zone_of(say("ny", -4, 1), now, here) == -4 * 3600 && z.zone_of(say("ny", -5, 1), now, here) == -4 * 3600
+    assert z.zone_of("<34>${old_time(now + 601 * SECOND - 5 * 3600 * SECOND)} ny app: x", now + 601 * SECOND, here) == -5 * 3600
+    // And when they change here, those from here change too.
+    assert z.zone_of(say("here", 2, 1), now, 7200) == 7200 && z.zone_of(say("london", 0, 1), now, 7200) == 0
+    assert z.zone_of("<34>1 2026-12-31T08:11:12Z h a - - - x", now, here) == here && z.zone_of("no time", now, here) == here
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        z.save("/d/zones.json")
+        let again = read_zones("/d/zones.json")
+        assert again.zone_of(say("ny", -5, 9000), now, here) == -5 * 3600 && !again.changed
+    }
+}
+
+/// A message of a host whose clock is so many hours ahead of UTC, that comes so many seconds after it was written.
+priv fn say(host: str, hours: i64, late: i64) -> str { "<34>${old_time(NOW + hours * 3600 * SECOND - late * SECOND)} $host app: x" }
+
+/// `Dec 31 10:11:12`
+priv fn old_time(ts: i64) -> str {
+    let s = show_time(ts)
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    "${names[(std.num.parse_u64(s[5..7]) ?? 1) - 1]} ${s[8..10]} ${s[11..19]}"
+}
+
+test "names of files after a rotation" {
+    for (file, yes) in [("app.log.1", true), ("app.log-20270101", true), ("app.log.2027-01-01T10:00:00Z", true), ("app.1.log", true), ("app-2027-01-01.log", true), ("app.log", false), ("app.log.1.gz", false), ("app-error.log", false), ("app2.log", false), ("other.log", false), ("app.log.old", false), ("app.log.", false)] { assert is_rotation(file, "app.log") == yes }
+    assert is_rotation("syslog.1", "syslog") && !is_rotation("syslog2", "syslog")
+}
+
 test "a file is followed over a restart and a rotation" {
-    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemFs, std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("follow")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = tmp.path().clone()
@@ -310,19 +522,38 @@ test "a file is followed over a restart and a rotation" {
         provide { Store.Disk("$dir/data") } {
             let r = Read { path: log.clone() }
             let note = "$dir/note"
-            assert !read_on(mut r, false, note, "")? && Store.totals().lines == 0
+            assert !read_on(mut r, false, note, "", false)? && Store.totals().lines == 0
             let _ = append(log, "new line\nhalf", false)?
-            assert read_on(mut r, true, note, "service=x")? && Store.totals().lines == 1
-            assert !read_on(mut r, true, note, "")? && r.at == 18
+            assert read_on(mut r, true, note, "service=x", false)? && Store.totals().lines == 1
+            assert !read_on(mut r, true, note, "", false)? && r.at == 18
             // The log is rotated after one more line: a new file has the name, and the end of the old one still counts.
             let _ = append(log, " a line, and whole\n", false)?
             std.sys.Fs.rename(log, "$log.1")?
             std.sys.write_text(log, "a\nb\n")?
-            assert read_on(mut r, true, note, "")? && Store.totals().lines == 2
-            let _ = read_on(mut r, true, note, "")?
+            assert read_on(mut r, true, note, "", false)? && Store.totals().lines == 2
+            while read_on(mut r, true, note, "", false)? {}
             assert Store.totals().lines == 4
             let back = std.json.decode<Read>(std.sys.Fs.read_text(note)?)?
             assert back.at == 4 && back.path == log
+            // Rotated twice while nobody looked, with names of another kind, and with a last line that has no end.
+            let _ = append(log, "c\nlast words", false)?
+            std.sys.Fs.rename(log, "$dir/app.2.log")?
+            std.sys.write_text(log, "d\n")?
+            std.sys.Fs.rename(log, "$dir/app.1.log")?
+            std.sys.write_text(log, "e\nno end")?
+            std.sys.write_text("$dir/app-error.log", "not ours\n")?
+            while read_on(mut r, true, note, "", false)? {}
+            assert Store.totals().lines == 8
+            // After a while, a line counts without its end too.
+            while read_on(mut r, true, note, "", true)? { if Store.totals().lines > 9 { break } }
+            assert Store.totals().lines == 9
+            // One that is there only later is read from its beginning.
+            let late = Read { path: "$dir/late.log" }
+            let early: Option<bool> = try read_on(mut late, false, "$dir/note2", "", false)
+            assert early is .None
+            std.sys.write_text("$dir/late.log", "first\n")?
+            let _ = read_on(mut late, true, "$dir/note2", "", false)?
+            assert Store.totals().lines == 10
         }
     }
 }

@@ -76,7 +76,7 @@ priv fn zone_at(s: [u8], from: u64) -> Found {
     let at = if from + 1 < s.len() && s[from] == ' ' && (s[from + 1] == '+' || s[from + 1] == '-') { from + 1 } else { from }
     if at >= s.len() { return none }
     if s[at] == 'Z' || s[at] == 'z' { return Found { ts: 0, end: at + 1 } }
-    if s[at] != '+' && s[at] != '-' { return none }
+    if s[at] != '+' && s[at] != '-' { return zone_name_at(s, from) }
     let h = digits(s, at + 1, 2)
     if h < 0 || h > 14 { return none }
     let colon = at + 3 < s.len() && s[at + 3] == ':'
@@ -84,6 +84,27 @@ priv fn zone_at(s: [u8], from: u64) -> Found {
     let end = if m < 0 { at + 3 } else if colon { at + 6 } else { at + 5 }
     let ns = (h * 3600 + (if m < 0 { 0 } else { m }) * 60) * SECOND
     Found { ts: if s[at] == '-' { 0 - ns } else { ns }, end }
+}
+
+/// Names of time zones that mean only one thing, or nearly, with their hours east of UTC.
+const ZONES: [(str, i64); 19] = [("UTC", 0), ("GMT", 0), ("WET", 0), ("WEST", 1), ("BST", 1), ("CET", 1), ("CEST", 2), ("EET", 2), ("EEST", 3), ("MSK", 3), ("JST", 9), ("EST", -5), ("EDT", -4), ("CST", -6), ("CDT", -5), ("MST", -7), ("MDT", -6), ("PST", -8), ("PDT", -7)]
+
+/// The name of a zone after a space, as databases write it: `2026-12-31 10:11:12.345 CET`.
+@overflow(wrap)
+priv fn zone_name_at(s: [u8], from: u64) -> Found {
+    let none = Found { ts: 0, end: from }
+    if from + 4 > s.len() || s[from] != ' ' { return none }
+    let end = from + 1
+    while end < s.len() && s[end] >= 'A' && s[end] <= 'Z' { end += 1 }
+    if end - from < 4 || end - from > 5 || end < s.len() && (s[end] | 32 >= 'a' && s[end] | 32 <= 'z' || s[end] >= '0' && s[end] <= '9' || s[end] == '-' || s[end] == '_' || s[end] == '.') { return none }
+    for (name, hours) in ZONES { if std.bytes.eq(s[from + 1..end], name) { return Found { ts: hours * 3600 * SECOND, end } } }
+    none
+}
+
+/// Whether a text is a date without a time of day.
+pub fn is_day(s: [u8]) -> bool {
+    let t = std.bytes.trim_ascii(s)
+    t.len() == 10 && !(t[4] >= '0' && t[4] <= '9')
 }
 
 /// The date and time that a text begins with. Without a year, it is the one that brings it closest to `now`.
@@ -139,7 +160,7 @@ pub fn time_at(s: [u8], from: u64, now: i64) -> Option<Found> {
         let .Some(clock) = clock_at(s, at + 7) else { return .None }
         // Fri Oct 11 22:14:15 2024
         let y = if clock.end + 5 <= s.len() && s[clock.end] == ' ' { digits(s, clock.end + 1, 4) } else { -1 }
-        if y >= 1970 && y <= LAST_YEAR && (clock.end + 5 == s.len() || !(s[clock.end + 5] >= '0' && s[clock.end + 5] <= '9')) {
+        if y >= 1970 && y <= LAST_YEAR && (clock.end + 5 == s.len() || s[clock.end + 5] == ' ' || s[clock.end + 5] == ']' || s[clock.end + 5] == ',') {
             return .Some(Found { ts: days_from(y, month, day) * 86_400 * SECOND + clock.ts, end: clock.end + 5 })
         }
         let this = std.time.civil_from_days(std.num.clamp(day_of(now), 0, 100_000)).year.to_i64()
@@ -147,7 +168,8 @@ pub fn time_at(s: [u8], from: u64, now: i64) -> Option<Found> {
         // In January, a line from December is from last year. And where the sun rises earlier, next year begins earlier.
         let next = days_from(this + 1, month, day) * 86_400 * SECOND + clock.ts
         if ts > now + 30 * DAY_NS { ts = days_from(this - 1, month, day) * 86_400 * SECOND + clock.ts } else if next < now + 2 * DAY_NS { ts = next }
-        return .Some(Found { ts, end: clock.end })
+        let zone = zone_name_at(s, clock.end)
+        return .Some(Found { ts: ts - zone.ts, end: zone.end, zoned: zone.end > clock.end })
     }
     .None
 }
@@ -302,7 +324,9 @@ test "times at the start of a line" {
     assert begins("10/Oct/2000:13:55:36 -0700] \"GET") == ("2000-10-10T20:55:36.000Z", 26)
     assert begins("Oct 11 22:14:15 mymachine su:") == ("2026-10-11T22:14:15.000Z", 15)
     assert begins("Jan  2 22:14:15 mymachine") == ("2026-01-02T22:14:15.000Z", 15)
-    assert begins("Fri Oct 11 22:14:15 2024 x") == ("2024-10-11T22:14:15.000Z", 24)
+    assert begins("Fri Oct 11 22:14:15 2024 x") == ("2024-10-11T22:14:15.000Z", 24) && begins("Oct 11 22:14:15 2001:db8::1 app:") == ("2026-10-11T22:14:15.000Z", 15)
+    assert begins("2026-12-31 10:11:12.345 CET [12] LOG:") == ("2026-12-31T09:11:12.345Z", 27) && begins("2026-12-31 10:11:12 UTC") == ("2026-12-31T10:11:12.000Z", 23) && begins("Mar  1 18:46:11.123 UTC: %SYS") == ("2026-03-01T18:46:11.123Z", 23)
+    assert begins("2026-12-31 10:11:12 ERROR x").1 == 19 && begins("2026-12-31 10:11:12 CETUS x").1 == 19 && begins("2026-12-31 10:11:12 EST-5 x").1 == 19 && begins("2026-12-31 10:11:12 PDT").0 == "2026-12-31T17:11:12.000Z"
     assert begins("2026-12-31 10:11:12.5 INFO") == ("2026-12-31T10:11:12.500Z", 21)
     assert begins("nothing at all here").1 == 0 && begins("1234567 abcdefg").1 == 0
     // Early in January, December was last year. And at the end of December, it can be next year somewhere.

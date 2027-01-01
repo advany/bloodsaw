@@ -118,7 +118,7 @@ with socket.socket() as s:
     if s.connect_ex(('127.0.0.1', port)) == 0: sys.exit(f'Something else answers on port {port}. Choose another one with PORT=')
 log = open(work + '.log', 'w+')
 def start():
-    p = subprocess.Popen([bin, '--data', work, '--port', str(port), '--syslog', str(port + 1), '--keep', '0'], env={**os.environ, 'BLOODSAW_KEY': KEY}, stdout=subprocess.DEVNULL, stderr=log)
+    p = subprocess.Popen([bin, '--data', work, '--port', str(port), '--syslog', str(port + 1), '--keep', '0'], env={**os.environ, 'BLOODSAW_KEY': KEY, 'BLOODSAW_SEND_KEY': 'off'}, stdout=subprocess.DEVNULL, stderr=log)
     for _ in range(400):
         try: http.client.HTTPConnection('127.0.0.1', port, timeout=2).connect(); return p
         except OSError: time.sleep(.02)

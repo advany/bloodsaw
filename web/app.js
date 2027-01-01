@@ -9,13 +9,17 @@ const h = (tag, props = {}, ...kids) => {
   e.append(...kids.flat(9).filter(x => x != null && x !== false)); return e;
 };
 const svg = (tag, props = {}, ...kids) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const [k, v] of Object.entries(props)) e.setAttribute(k, v); e.append(...kids); return e; };
-const num = n => n.toLocaleString('en'), short = n => n < 10000 ? num(n) : n < 1e6 ? (n / 1e3).toFixed(n < 1e5 ? 1 : 0) + 'K' : n < 1e9 ? (n / 1e6).toFixed(n < 1e8 ? 1 : 0) + 'M' : (n / 1e9).toFixed(1) + 'B';
+const num = n => Number(n?.['='] ?? n).toLocaleString('en'), short = n => n < 10000 ? num(n) : n < 1e6 ? (n / 1e3).toFixed(n < 1e5 ? 1 : 0) + 'K' : n < 1e9 ? (n / 1e6).toFixed(n < 1e8 ? 1 : 0) + 'M' : (n / 1e9).toFixed(1) + 'B';
 const size = n => { const u = ['bytes', 'KB', 'MB', 'GB', 'TB']; let i = 0; while (n >= 1000 && i < 4) { n /= 1000; i++; } return (i && n < 10 ? n.toFixed(1) : Math.round(n)) + ' ' + u[i]; };
 const get = async (path, body) => {
   const r = await fetch(path, body ? { method: 'POST', body: JSON.stringify(body) } : {});
   if (r.status === 401 || r.redirected) { location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search); throw new Error('login'); }
-  const j = await r.json(); if (!r.ok) throw new Error(j.errors?.[0] ?? r.statusText); return j;
+  const j = exact(await r.text()); if (!r.ok) throw new Error(j.errors?.[0] ?? r.statusText); return j;
 };
+/** Reads JSON. A browser rounds very long numbers, and an id with another end is another id, so those stay text: {'=': '1234567890123456789'}. */
+const exact = text => JSON.parse(text.replace(/"(?:[^"\\]|\\.)*"|-?(?:\d{16,}(?:\.\d+)?|\d+\.\d{16,})(?:[eE][+-]?\d+)?/g, m => m[0] === '"' ? m : `{"=":"${m}"}`));
+const json = v => v?.['='] ?? (Array.isArray(v) ? `[${v.map(json).join(', ')}]` : v && typeof v === 'object' ? `{${Object.entries(v).map(([k, x]) => `${JSON.stringify(k)}: ${json(x)}`).join(', ')}}` : JSON.stringify(v));
+const plain = v => typeof v === 'string' ? v : json(v);
 
 // From bad to good, in the order in which the bars are stacked from the blade up.
 const LEVELS = [['critical', 'critical', ['critical', 'alert', 'emergency']], ['error', 'error', ['error']], ['warn', 'warn', ['warn']], ['notice', 'notice', ['notice']], ['info', 'quiet', ['info']], ['ok', 'ok', ['ok']], ['debug', 'debug', ['debug']]];
@@ -40,9 +44,9 @@ addEventListener('popstate', () => { read(); draw(); });
 // The search
 
 /** The parts of a search, as they were typed: words, fields and what stands between brackets. */
-const parts = q => q.match(/-?(?:[^\s"()]|"(?:[^"\\]|\\.)*"|\((?:[^()"]|"(?:[^"\\]|\\.)*")*\)|\\.)+/g) ?? [];
+const parts = q => q.match(/-?(?:\\.|[^\s"()\\]|"(?:[^"\\]|\\.)*"|\((?:[^()"]|"(?:[^"\\]|\\.)*")*\))+/g) ?? [];
 const quote = v => /^[\w.\-/@]+$/.test(v) && !/^-/.test(v) ? v : `"${v.replace(/["\\]/g, '\\$&')}"`;
-const term = (field, value) => `${field}:${quote(String(value))}`;
+const term = (field, value) => `${field.replace(/[\s()":\\*?]/g, '\\$&')}:${quote(plain(value))}`;
 const has = t => parts(state.q).includes(t);
 const toggle = t => { const opposite = t.startsWith('-') ? t.slice(1) : '-' + t, all = parts(state.q).filter(x => x !== opposite); go({ q: (all.includes(t) ? all.filter(x => x !== t) : [...all, t]).join(' ') }); };
 
@@ -53,7 +57,7 @@ function searchBar() {
   const word = () => { const to = input.selectionStart, from = Math.max(input.value.lastIndexOf(' ', to - 1), input.value.lastIndexOf('(', to - 1)) + 1; return [from, to, input.value.slice(from, to).replace(/^-/, '')]; };
   const show = () => {
     const [, , w] = word(), colon = w.indexOf(':'), known = Object.fromEntries((last?.facets ?? []).map(f => [f.field, f.values]));
-    if (colon > 0 && known[w.slice(0, colon)]) list = known[w.slice(0, colon)].filter(v => String(v[0]).toLowerCase().startsWith(w.slice(colon + 1).toLowerCase())).slice(0, 8).map(v => [term(w.slice(0, colon), v[0]), short(v[1])]);
+    if (colon > 0 && known[w.slice(0, colon)]) list = known[w.slice(0, colon)].filter(v => plain(v[0]).toLowerCase().startsWith(w.slice(colon + 1).toLowerCase())).slice(0, 8).map(v => [term(w.slice(0, colon), v[0]), short(v[1])]);
     else if (w && colon < 0) list = fields.filter(f => f[0].toLowerCase().includes(w.toLowerCase()) && f[0] !== 'message').slice(0, 8).map(f => [f[0] + ':', short(f[1])]); else list = [];
     hints.replaceChildren(...list.map(([t, n], i) => h('button', { type: 'button', role: 'option', 'aria-selected': String(i === at), onmousedown: e => { e.preventDefault(); take(i); } }, h('span', {}, t), h('span', {}, n))));
     hints.hidden = !list.length;
@@ -117,7 +121,6 @@ function marked(text) {
   out.push(text.slice(at, 4000)); return out;
 }
 const value = (l, k) => l.fields.find(f => f[0] === k)?.[1];
-const plain = v => typeof v === 'string' ? v : JSON.stringify(v);
 /** What to show of a line without a message: its attributes. */
 const inside = l => l.fields.filter(f => f[0][0] === '@').slice(0, 14).flatMap(([k, v]) => [h('u', {}, k.slice(1) + '='), plain(v).slice(0, 200) + ' ']);
 
@@ -137,9 +140,9 @@ function whole(l, color) {
   return h('div', { class: 'whole', style: color }, pretty == null ? null : h('pre', {}, pretty),
     h('div', { class: 'do' }, h('button', { type: 'button', onclick: () => go({ q: service ? term('service', service) : host ? term('host', host) : '', from: at - 30e3, to: at + 30e3, range: '', live: false }) }, 'What happened around it'),
       value(l, 'trace_id') ? h('button', { type: 'button', onclick: () => go({ q: term('trace_id', value(l, 'trace_id')) }) }, 'All lines of this trace') : null,
-      h('button', { type: 'button', onclick: e => { navigator.clipboard.writeText(JSON.stringify(Object.fromEntries([['timestamp', l.ts], ...l.fields]), null, 2)); e.target.textContent = 'Copied'; } }, 'Copy as JSON')),
+      h('button', { type: 'button', onclick: e => { navigator.clipboard.writeText(`{\n${[['timestamp', l.ts], ...l.fields].map(([k, v]) => `  ${JSON.stringify(k)}: ${json(v)}`).join(',\n')}\n}`); e.target.textContent = 'Copied'; } }, 'Copy as JSON')),
     h('table', {}, h('tbody', {}, h('tr', {}, h('td', {}, 'time'), h('td', {}, l.ts), h('td')), ...l.fields.filter(f => f[0] !== 'message').sort((a, b) => order(a[0]) - order(b[0]) || (a[0] < b[0] ? -1 : 1)).map(([k, v]) => {
-      const list = Array.isArray(v) ? v.filter(x => typeof x !== 'object') : [v], simple = typeof v !== 'object' || list.length;
+      const one = x => typeof x !== 'object' || x?.['='], list = Array.isArray(v) ? v.filter(one) : [v], simple = one(v) || Array.isArray(v) && list.length;
       return h('tr', {}, h('td', {}, k), h('td', {}, plain(v)), h('td', {}, simple ? [h('button', { type: 'button', title: 'Only lines with this', onclick: () => toggle(term(k, list[0])) }, 'Only'), h('button', { type: 'button', title: 'Only lines without this', onclick: () => toggle('-' + term(k, list[0])) }, 'Without')] : null)); }))));
 }
 
@@ -147,7 +150,7 @@ const standard = ['status', 'service', 'source', 'host'];
 function facets(v) {
   const shown = v.facets.filter(f => f.values.length), rest = fields.filter(f => !standard.includes(f[0]) && f[0] !== 'message' && f[2] < 5000 && !(state.facets ?? []).includes(f[0]));
   return h('details', { class: 'facets', open: innerWidth > 900 }, h('summary', {}, 'Filter'),
-    shown.map(f => { const top = f.values[0][1]; let all = false; const list = h('div'), put = () => list.replaceChildren(...f.values.slice(0, all ? 50 : 6).map(([x, n]) => { const t = term(f.field, x); return h('button', { type: 'button', class: 'value', 'aria-pressed': String(has(t)), title: String(x), style: { '--w': n / top * 100 + '%' }, onclick: () => toggle(t) }, f.field === 'status' ? h('i', { style: { background: colorOf(x) } }) : null, h('span', {}, String(x)), h('b', {}, short(n))); }), f.values.length > 6 ? h('button', { type: 'button', class: 'more', onclick: () => { all = !all; put(); } }, all ? 'Fewer' : `${num(f.different - 6)} more`) : ''); put();
+    shown.map(f => { const top = f.values[0][1]; let all = false; const list = h('div'), put = () => list.replaceChildren(...f.values.slice(0, all ? 50 : 6).map(([x, n]) => { const t = term(f.field, x); return h('button', { type: 'button', class: 'value', 'aria-pressed': String(has(t)), title: plain(x), style: { '--w': n / top * 100 + '%' }, onclick: () => toggle(t) }, f.field === 'status' ? h('i', { style: { background: colorOf(x) } }) : null, h('span', {}, plain(x)), h('b', {}, short(n))); }), f.values.length > 6 ? h('button', { type: 'button', class: 'more', onclick: () => { all = !all; put(); } }, all ? 'Fewer' : `${num(f.different - 6)} more`) : ''); put();
       return h('section', { class: 'facet' }, h('header', {}, h('h2', {}, f.field), standard.includes(f.field) ? null : h('button', { type: 'button', onclick: () => go({ facets: state.facets.filter(x => x !== f.field) }) }, 'Remove')), list); }),
     rest.length ? h('section', { class: 'facet' }, h('header', {}, h('h2', {}, 'Other fields')), h('div', { class: 'fields' }, rest.map(f => h('button', { type: 'button', class: 'value', title: 'Show its values', onclick: () => go({ facets: [...(state.facets ?? []), f[0]] }) }, h('span', {}, f[0]), h('b', {}, short(f[1])))))) : null);
 }
@@ -215,7 +218,7 @@ function setupPage(main) {
   // Some senders have a port of their own in mind, so the port is always there.
   ++turn; const home = status.home, key = status.send_key, plainHttp = home.startsWith('http:'), { protocol, hostname, port: own } = new URL(home), port = own || (plainHttp ? 80 : 443), whole = `${protocol}//${hostname}:${port}`, code = text => { const p = h('pre', {}, h('code', {}, text)); p.append(h('button', { type: 'button', onclick: e => { navigator.clipboard.writeText(text); e.target.textContent = 'Copied'; } }, 'Copy')); return p; };
   const ways = {
-    'Datadog Agent': ['Change these lines in datadog.yaml, and restart the Agent. Everything else stays as it is' + (key ? ', also your API key, if you start Bloodsaw with that one as BLOODSAW_SEND_KEY.' : ', also your API key.'), `logs_enabled: true\nlogs_config:\n  logs_dd_url: "${hostname}:${port}"\n  use_http: true${plainHttp ? '\n  logs_no_ssl: true' : ''}
+    'Datadog Agent': ['Change these lines in datadog.yaml, and restart the Agent. Everything else stays as it is, also your own API key.', `logs_enabled: true\nlogs_config:\n  logs_dd_url: "${hostname}:${port}"${key ? `\n  api_key: "${key}"` : ''}\n  use_http: true${plainHttp ? '\n  logs_no_ssl: true' : ''}
   # Puts the Agent's own tags on every line. Datadog does that by itself.
   expected_tags_duration: 87600h`],
     OpenTelemetry: ['In the Collector, add an exporter and use it for logs.', `exporters:\n  otlphttp/bloodsaw:\n    logs_endpoint: ${home}/v1/logs${key ? `\n    headers:\n      Authorization: "Bearer ${key}"` : ''}\n\nservice:\n  pipelines:\n    logs:\n      exporters: [otlphttp/bloodsaw]`],

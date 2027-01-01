@@ -42,13 +42,13 @@ The same 11 million lines of a Hadoop file system, in four homes for logs on the
 
 In a billion lines, it counts a common word in 62 ms and finds an id in 44 ms. They take 5.6 GB, and were 142 GB.
 
-**Where others win:** Elasticsearch finds a word with a star, such as `16089*`, six times faster, because it keeps a list of all words. In JSON events, VictoriaLogs counts people and groups up to twice as fast, and both can go on working with the results. Elasticsearch, Loki and VictoriaLogs also grow over many machines, and Bloodsaw doesn't. [How we measured](bench/README.md)
+**Where others win:** Elasticsearch keeps a list of all words. So it finds a word with a star, such as `16089*`, six times faster, and counts the lines with a certain address four times faster. In JSON events, VictoriaLogs counts groups and people up to twice as fast, Elasticsearch finds who came first more than twice as fast, and both can go on working with the results. Elasticsearch, Loki and VictoriaLogs also grow over many machines, and Bloodsaw doesn't. [How we measured](bench/README.md)
 
 ## What it costs
 
-100 GB of logs a day, in lines of 1 KB, are 3 billion lines a month. At [Datadog's list price](https://www.datadoghq.com/pricing/list/) that is **$5,400 a month**: $0.10 for each GB, and $1.70 for each million lines that you can search for 15 days.
+100 GB of logs a day, in lines of 1 KB, are 3 billion lines a month. At [Datadog's list price](https://www.datadoghq.com/pricing/list/) that is **$5,400 a month** with a contract for a year: $0.10 for each GB, and $1.70 for each million lines that you can search for 15 days.
 
-Here, 15 days of that take 70 GB of disk if your logs are like those of a file system, and 360 GB if they are JSON full of ids and texts that people wrote. That fits on one server with 8 cores, 64 GB of memory and two disks of 512 GB, for **€101 a month** [at Hetzner](https://www.hetzner.com/dedicated-rootserver/ax42/). Taking 100 GB a day needs less than a hundredth of it.
+Here, 15 days of that take 70 GB of disk if your logs are like those of a file system, and 360 GB if they are JSON full of ids and texts that people wrote. That fits on one server with 8 cores, 64 GB of memory and two disks of 512 GB, for **€101 a month** without VAT, and €49 once, [at Hetzner](https://www.hetzner.com/dedicated-rootserver/ax42/). Taking 100 GB a day needs less than a hundredth of it.
 
 The difference is that you run it yourself, and that there is no second machine that takes over.
 
@@ -56,7 +56,7 @@ The difference is that you run it yourself, and that there is no second machine 
 
 | | What you change |
 | --- | --- |
-| [Datadog Agent](docs/senders.md#datadog-agent) | `logs_dd_url`, `use_http` and `expected_tags_duration` in `datadog.yaml` |
+| [Datadog Agent](docs/senders.md#datadog-agent) | Four lines under `logs_config` in `datadog.yaml` |
 | [OpenTelemetry](docs/senders.md#opentelemetry) | `logs_endpoint` |
 | [Filebeat, Logstash, and others for Elasticsearch](docs/senders.md#elasticsearch-for-filebeat-fluent-bit-vector-and-logstash) | `hosts` |
 | [Promtail, Alloy, and others for Loki](docs/senders.md#loki-for-promtail-alloy-fluent-bit-and-vector) | `url` |
