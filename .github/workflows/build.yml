@@ -39,7 +39,8 @@ jobs:
       - name: Kill it while lines pour in, and look for every line that was confirmed
         run: python3 bench/crash.py ./bloodsaw 20
       - name: Send requests that no program would send
-        run: python3 bench/odd.py ./bloodsaw 30
+        # These computers are small, and it asks for everything at once.
+        run: SLOW=60 python3 bench/odd.py ./bloodsaw 30
       - name: Compare every answer with plain Python
         run: pip install -q --break-system-packages regex && python3 bench/right.py ./bloodsaw
       - uses: actions/upload-artifact@v7

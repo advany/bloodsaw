@@ -339,7 +339,7 @@ priv struct Reached { path: str = "", inode: u64 = 0, at: u64 = 0, time: i64 = 0
 @derive(std.Json)
 priv struct Read { path: str = "", now: Reached = Reached {}, before: Reached = Reached {}, until: i64 = 0 }
 
-/// How long the file of before is still looked at after a rotation.
+/// After a rotation, the file of before is still looked at until nothing came for so long.
 const STILL: i64 = 60 * SECOND
 
 priv fn note_path(dir: str, path: str) -> str { "$dir/follow/${std.enc.hex_str(std.hash.blake3(path))[..16]}.json" }
@@ -371,6 +371,7 @@ priv fn read_on(mut r: Read, known: bool, note: str, about: str) -> bool needs {
     if r.before.inode != 0 {
         let over = std.time.wall_ns() >= r.until
         if is_still_there(mut r.before) && take_more(mut r.before, about, over)? {
+            if !over { r.until = std.time.wall_ns() + STILL }
             save_note(note, r)?
             return true
         }

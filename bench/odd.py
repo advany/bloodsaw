@@ -5,7 +5,7 @@ In the end it reads every line back, before and after a restart, because a bad l
 import gzip, http.client, json, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
 
 bin, seconds, seed = sys.argv[1], float((sys.argv[2:] or [40])[0]), int((sys.argv[3:] or [time.time_ns() % 10 ** 6])[0])
-port, KEY = int(os.environ.get('PORT', 17791)), 'key_odd'; work = tempfile.mkdtemp(prefix='odd-', dir=os.environ.get('TMP_IN')); over = threading.Event(); lock = threading.Lock(); seen, trouble, recent = {}, [], []
+port, KEY = int(os.environ.get('PORT', 17791)), 'key_odd'; work = tempfile.mkdtemp(prefix='odd-', dir=os.environ.get('TMP_IN')); over = threading.Event(); slow = float(os.environ.get('SLOW', 8)); lock = threading.Lock(); seen, trouble, recent = {}, [], []
 
 deep = lambda n, a='[', b=']': a * n + '1' + b * n
 NASTY = [0, -1, 1, 2 ** 31, 2 ** 53 + 1, 2 ** 63 - 1, 2 ** 63, 2 ** 64, -2 ** 63, -2 ** 63 - 1, 10 ** 30, 1e308, -1e308, 5e-324, 0.1, -0.0, True, False, None, '', ' ', '\0', '\ufffd', '\ud7ff', '𝕏🩸' * 9, 'é' * 300, 'a' * 70000, '1' * 400, '-', '*', '**', '?', '\\', '"', '\n\n', '{', '{"a":', '[1,2', '{"a":{"b":[{"c":1}]}}', 'NaN', 'Infinity',
@@ -95,7 +95,7 @@ def one(c):
     with lock:
         seen[(at, r.status)] = seen.get((at, r.status), 0) + 1
         if r.status >= 500 and r.status != 503: trouble.append((path, r.status, b[:200], (body or b'')[:300]))
-        if took > 8: trouble.append((path, 'slow', round(took, 1), (body or b'')[:300]))
+        if took > slow: trouble.append((path, 'slow', round(took, 1), (body or b'')[:300]))
 
 def sender():
     c = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
