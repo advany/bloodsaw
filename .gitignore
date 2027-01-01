@@ -8,3 +8,7 @@ node_modules/
 /dev.sh
 /run.sh
 __pycache__/
+/film/shots/
+/film/*.wav
+/film/*.mp4
+/film/timing.json

@@ -32,3 +32,16 @@ Then build it again, and let a browser click through it. This needs Chrome:
 ```bash
 node click.mjs ../bloodsaw
 ```
+
+## The film
+
+[`film`](../film) makes [the film](film.mp4): the sawmill, the pages and the sound. It needs Node, Chrome, ffmpeg, and Python with numpy and scipy, and a Mac for the font Menlo. First take the pictures from a running `bloodsaw demo`, with the key that it shows. Do that between 04:10 and midnight, because the film says at what time the trouble of the last night began:
+
+```bash
+(cd tools && npm install) && cd film && npm install
+node shoot.mjs http://localhost:7700 key_…
+node timing.mjs > timing.json && python3 sound.py
+node render.mjs ../docs/film.mp4 5 9
+```
+
+All numbers that it says are in `numbers.json`, and come from [how we measured](../bench/README.md) and from the demo.

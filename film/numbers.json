@@ -1,0 +1,15 @@
+{
+  "title": "100 GB of logs a day",
+  "datadog": "$5,400", "datadog_usd": 5400,
+  "ours": "$107", "ours_usd": 106.6,
+  "cheaper": "50x",
+  "price_note": "Each log is $100 a month. List prices, 15 days to search. Ours is a server of €101 at Hetzner, 1 Jan 2027.",
+  "before_gb": 142, "after_gb": 5.8,
+  "id": "blk_-1608999687637677321",
+  "line": "081113 203518 143 INFO dfs.DataNode$DataXceiver: Receiving block blk_-1608999687637677321 src: /10.250.19.102:54106 dest: /10.250.19.102:50010",
+  "found": "42 ms",
+  "race": [["Bloodsaw", 0.054], ["Elasticsearch", 0.436], ["VictoriaLogs", 0.633], ["Loki", 28.674]],
+  "faster": "8x to 530x faster",
+  "race_note": "Same machine, same lines, same answers. 1 Jan 2027.",
+  "link": "github.com/advany/bloodsaw"
+}
