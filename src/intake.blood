@@ -85,7 +85,7 @@ pub fn read_delivery(mut t: Table, body: [u8], d: Delivery) fails { Refused } {
 
 /// Starts a line, unless there are too many already.
 priv fn begin(mut t: Table, mut line: Draft) fails { Refused } {
-    if t.rows() >= MAX_ROWS { fail Refused { status: 413, why: TOO_MANY } }
+    if t.rows() >= MAX_ROWS || t.too_many { fail Refused { status: 413, why: TOO_MANY } }
     line.start(mut t)
 }
 

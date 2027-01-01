@@ -26,3 +26,9 @@ The page is in [`web`](../web). After a change, put it in the program:
 ```bash
 cd tools && npm install && node assets.mjs
 ```
+
+Then build it again, and let a browser click through it. This needs Chrome:
+
+```bash
+node click.mjs ../bloodsaw
+```

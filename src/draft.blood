@@ -55,6 +55,9 @@ pub struct Draft {
     /// Tags that aren't written yet: name and value, each with its length in front. And how many.
     priv waiting: Vec<u8> = []
     priv waiting_tags: u64 = 0
+    /// A bit for each name among them, which several names can share, and whether one name is there twice.
+    priv names: u64 = 0
+    priv twice: bool = false
 }
 
 /// Whether the line itself said when it was written.
@@ -70,6 +73,8 @@ pub fn Draft.start(mut d: Draft, mut t: Table) {
     d.own = 0
     d.waiting.clear()
     d.waiting_tags = 0
+    d.names = 0
+    d.twice = false
     d.coarse = false
     d.more.clear()
 }
@@ -169,13 +174,45 @@ pub fn Draft.tags(mut d: Draft, text: [u8]) {
     }
 }
 
+/// With more tags than this, their names are looked up in a map.
+const MANY_TAGS: u64 = 40
+
 /// One tag. If the line has it already with another value, it gets both. It is written when the line is finished.
+@overflow(wrap)
 pub fn Draft.tag(mut d: Draft, name: [u8], value: [u8]) {
+    if d.waiting_tags < MANY_TAGS {
+        let bit = 1u64 << ((name.len() * 5 + (if name.len() > 0 { name[name.len() - 1].to_u64() } else { 0 })) & 63).to_u32()
+        if d.names & bit != 0 && !d.twice { d.twice = has_tag(d.waiting, name) }
+        d.names = d.names | bit
+    }
     d.waiting_tags += 1
     push_len(mut d.waiting, name.len())
     d.waiting.push_bytes(name)
     push_len(mut d.waiting, value.len())
     d.waiting.push_bytes(value)
+}
+
+/// Whether one of these tags has this name.
+priv fn has_tag(all: [u8], name: [u8]) -> bool {
+    let at: u64 = 0
+    while at < all.len() {
+        let (a, _) = next_tag(all, mut at)
+        if std.bytes.eq(all[a.0..a.1], name) { return true }
+    }
+    false
+}
+
+/// The different values of the tags with this name.
+priv fn values_of(all: [u8], name: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let (a, b) = next_tag(all, mut at)
+        if !std.bytes.eq(all[a.0..a.1], name) { continue }
+        let value = std.text.from_utf8_lossy(all[b.0..b.1])
+        if !out.contains(value) { out.push(move value) }
+    }
+    out
 }
 
 /// A label that names the service or the host. A second one that says something else stays a tag.
@@ -189,9 +226,12 @@ priv fn Draft.write_tags(mut d: Draft, mut t: Table) {
     if d.waiting_tags == 0 { return }
     let all = std.mem.take(mut d.waiting)
     let at: u64 = 0
-    if d.waiting_tags < 40 { while at < all.len() {
+    if d.waiting_tags < MANY_TAGS { while at < all.len() {
+        let from = at
         let (a, b) = next_tag(all, mut at)
-        d.put_tag(mut t, all[a.0..a.1], all[b.0..b.1])
+        let name = all[a.0..a.1]
+        // A name that is there twice is written once, with all its values. Names that mean something else take their own way.
+        if !d.twice || is_taken(name) { d.put_tag(mut t, name, all[b.0..b.1]) } else if !has_tag(all[..from], name) { d.tag_list(mut t, std.text.from_utf8_lossy(name), values_of(all[from..], name)) }
     } } else {
         // With very many of them, all values of a name are gathered first. A list that grows one by one would take room for
         // every step.
@@ -246,25 +286,21 @@ priv fn is_taken(name: [u8]) -> bool {
 /// The column of a tag that every line can have.
 priv fn column_of(name: [u8]) -> u64 { if std.bytes.eq(name, "service") { COL_SERVICE } else if std.bytes.eq(name, "source") { COL_SOURCE } else if std.bytes.eq(name, "host") { COL_HOST } else { NO_COLUMN } }
 
-/// A tag with many values.
+/// A tag with all its values. Each list that a line gets on the way would take room, so there is only one.
 priv fn Draft.tag_list(mut d: Draft, mut t: Table, name: str, values: Vec<str>) {
-    if values.len() == 0 { return }
-    d.put_tag(mut t, name, values[0])
-    if values.len() == 1 { return }
-    let at = t.column(d.prev, name)
-    let out = std.bytes.Bytes.new()
-    let had = std.bytes.Bytes.new()
-    let tag = t.cols[at].write(t.ts.len() - 1, mut had)
-    if tag == TAG_JSON { out.push_bytes(had.view_range(0, had.len() - 1)) } else {
-        out.push_byte('[')
-        std.json.push_str_bytes(mut out, had)
+    let known = t.find(name)
+    if values.len() < 2 || known is .Some(k) && t.has(k) || known is .None && t.cols.len() >= MAX_COLUMNS {
+        for v in values { d.put_tag(mut t, name, v) }
+        return
     }
-    for v in values.view_of()[1..] {
-        out.push_byte(',')
+    let out = std.bytes.Bytes.new()
+    for v in values {
+        out.push_byte(if out.len() == 0 { '[' } else { ',' })
         std.json.push_str(mut out, v)
     }
     out.push_byte(']')
-    t.put(at, TAG_JSON, out)
+    d.prev = t.column(d.prev, name)
+    t.put(d.prev, TAG_JSON, out)
 }
 
 priv fn Draft.put_tag(mut d: Draft, mut t: Table, key: [u8], value: [u8]) {

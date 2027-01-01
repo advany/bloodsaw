@@ -125,10 +125,10 @@ pub fn Table.put(mut t: Table, col: u64, tag: u8, text: [u8]) {
     if t.cols[col].split { let _ = split_in(text, tag == TAG_JSON, mut t.entry, mut t.cols[col].vars) } else { t.entry.push_bytes(text) }
     let last = t.cols[col].last
     let code = if last != 0 && std.bytes.eq(t.cols[col].dict.entry(last.to_u64()), t.entry) { last } else {
-        let new = t.cols[col].dict.intern(t.entry)
-        // A line can name a field more than once, so there can be more values than lines.
-        if new.to_u64() > MAX_ROWS { t.too_many = true }
-        new.to_u16()
+        let new = t.cols[col].dict.intern(t.entry).to_u64()
+        // A line can name a field more than once, so there can be more values than lines. Then this one has none.
+        if new > MAX_ROWS { t.too_many = true }
+        if new > MAX_ROWS { 0 } else { new.to_u16() }
     }
     t.cols[col].last = code
     t.cols[col].set(row, code, start)

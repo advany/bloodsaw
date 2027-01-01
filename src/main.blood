@@ -156,7 +156,7 @@ pub fn main() -> u8 {
             Halfway { why } => complain("$why.")
             Busy { dir } => complain("Another Bloodsaw is using the folder $dir. Stop that one first, choose another folder with --data, or send the file to it, as the page Set up shows.")
             Foreign { dir } => complain("The lines in the folder $dir are from another version of Bloodsaw, which writes them in another way. Use that version for them, or choose another folder with --data.")
-            std.sys.IoError { path, kind } => complain(if kind is .Other { code } && (code == 48 || code == 98) { "Something else is using that port. Choose another one with --port." } else { "$path: ${std.text.show(kind)}" })
+            std.sys.IoError { path, kind } => complain(if is_port_taken(kind) { "Something else is using that port. Choose another one with --port." } else { "$path: ${std.text.show(kind)}" })
             _ => complain("The server could not start.")
         }
     }
@@ -175,6 +175,7 @@ priv fn lock_folder(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.
         if above.len() > 0 { std.sys.Fs.make_dir_all(above)? }
         // Logs know a lot, and your key is in it, so other users of this computer can't look inside.
         std.sys.Fs.create_dir_mode(dir, 0o700) ?? ()
+        sync_names(if above.len() > 0 { above } else { "." }) ?? ()
     }
     std.sys.Fs.make_dir_all(dir)?
     let fd = std.sys.Fs.open("$dir/lock", .ReadWriteCreate)?
@@ -241,7 +242,7 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks, Room, http.Clie
             })?
         }
         let addr = if o.public_ { http.ANY_ADDR } else { http.LOOPBACK }
-        let listener = http.listen_on(addr, o.port.to_u16())?
+        let listener = take_port(addr, o.port.to_u16())?
         defer std.sys.Net.close_quiet(move listener)
         let s = Desk.read()
         let t = Store.totals()
@@ -286,6 +287,20 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks, Room, http.Clie
         std.sys.Stdio.eprintln(if packed is .Some(_) { "Stopped. Everything is saved." } else if unsaved == 0 { "Stopped. Everything is saved, but the disk is too full to pack the last lines." } else { "Stopped. The disk is full and didn't keep all of the last ${with_commas(unsaved)} lines." })
     }
 }
+
+/// Linux can hold the port of a program for a moment after that has stopped or was killed. So this tries for three seconds.
+priv fn take_port(addr: u32, port: u16) -> std.os.Fd needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    for _ in 0..30u64 {
+        match try http.listen_on(addr, port) {
+            .Ok(fd) => return fd
+            .Err(e) => if !is_port_taken(e.kind) { fail e }
+        }
+        std.tasks.sleep(std.time.millis(100)) ?? break
+    }
+    http.listen_on(addr, port)?
+}
+
+priv fn is_port_taken(kind: std.sys.IoKind) -> bool { kind is .Other { code } && (code == 48 || code == 98) }
 
 /// Work that has to be done now and then: putting lines on the disk for good, and forgetting old days.
 priv fn look_after(stop: std.sync.Atomic<bool>, o: Options) needs { Store, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Room } {
@@ -459,8 +474,8 @@ const LONGEST_LINE: u64 = 1_000_000_000
 
 /// What was put away before stays.
 priv fn stopped_at(path: Option<str>, lines: u64, why: str) -> Halfway needs { Store } {
-    Store.sync() ?? ()
-    Halfway { why: "Stopped after ${with_commas(lines)} lines of ${path ?? "the input"}, which are in now: $why" }
+    let kept: Option<()> = try Store.sync()
+    Halfway { why: "Stopped after ${with_commas(lines)} lines of ${path ?? "the input"}, ${if kept is .Some(_) { "which are in now" } else { "and the disk didn't keep all of those" }}: $why" }
 }
 
 priv fn read_piece(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -487,18 +502,24 @@ pub fn part_end(b: [u8], from: u64) -> u64 {
     at
 }
 
+/// Where to cut lines in two: behind the first one that ends after the middle, or else behind the last one before it. If
+/// there is only one line, that is 0.
+pub fn middle_of_lines(b: [u8]) -> u64 {
+    if b.len() == 0 { return 0 }
+    let cut = std.bytes.find_byte(b, b.len() / 2, b.len() - 1, '\n') + 1
+    if cut < b.len() { return cut }
+    cut = b.len() / 2
+    while cut > 0 && b[cut - 1] != '\n' { cut -= 1 }
+    cut
+}
+
 /// The blocks of a part of a file. Mostly that is one. If the lines name one field over and over, they need more tables.
 priv fn make_blocks(b: [u8], about: str, now: i64, gen: u64) -> Vec<(Vec<u8>, BlockInfo)> needs { Store } fails { Refused } {
     let t = Table.new()
     let read: Result<(), Refused> = try read_delivery(mut t, b, Delivery { kind: KIND_LINES, now, extra: about.clone() })
     if read is .Err(e) && e.why != TOO_MANY { fail Refused { status: e.status, why: e.why.clone() } }
     if read is .Err(_) || t.too_many {
-        // In two at the end of a line: the first one after the middle, or else the last one before it.
-        let cut = std.bytes.find_byte(b, b.len() / 2, b.len() - 1, '\n') + 1
-        if cut >= b.len() {
-            cut = b.len() / 2
-            while cut > 0 && b[cut - 1] != '\n' { cut -= 1 }
-        }
+        let cut = middle_of_lines(b)
         if cut == 0 { fail Refused { status: 413, why: "a line names one field more than 65,535 times" } }
         let all = make_blocks(b[..cut], about, now, gen)?
         for x in move make_blocks(b[cut..], about, now, Store.reserve(1))? { all.push(move x) }
@@ -617,19 +638,16 @@ test "what can't become one block becomes more" {
     }
 }
 
-test "too little room costs one day at a time" { provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemFs, std.tasks.PoolTasks } { run_out_of_room(std.sync.Atomic.new<u64>(4 * GB))? } }
-
-priv fn run_out_of_room(free: std.sync.Atomic<u64>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Refused } {
-    provide { Room.Fixed(free) } {
-        let tmp = std.test.TempDir.with_prefix("room")?
-        defer std.test.TempDir.close_quiet(move tmp)
-        provide { Store.Disk(tmp.path().clone()) } {
+test "too little room costs one day at a time" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.tasks.PoolTasks, std.sim.SimDisk(), std.sys.SimFs, Room.Said("/room") } {
+        std.sys.write_text("/room", "${4 * GB}")?
+        provide { Store.Disk("/d") } {
             let today: i64 = 20_000
             for back in [3i64, 2, 1, 0] {
                 let _ = send_some(0, 100, (today - back) * DAY_NS)?
                 Store.flush((today - back) * DAY_NS)?
             }
-            let o = Options { data: tmp.path().clone() }
+            let o = Options { data: "/d" }
             let cleared: u64 = 0
             // The room of the first day isn't back yet, so the next one stays, and lines still come in.
             for _ in 0..5u64 { make_room(o, today, mut cleared) }
@@ -642,7 +660,7 @@ priv fn run_out_of_room(free: std.sync.Atomic<u64>) needs { std.sys.Clock, std.s
             }
             let r = try send_some(0, 1, today * DAY_NS)
             assert r is .Err(e) && e.status == 503 && Store.totals().full
-            free.store(6 * GB, .Relaxed)
+            std.sys.write_text("/room", "${6 * GB}")?
             make_room(o, today, mut cleared)
             assert !Store.totals().full && send_some(0, 1, today * DAY_NS)? == 1
         }

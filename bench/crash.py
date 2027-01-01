@@ -48,6 +48,11 @@ try:
             q = subprocess.Popen([bin, '--data', work, '--port', str(port)], env={**os.environ, 'BLOODSAW_KEY': KEY, 'BLOODSAW_SEND_KEY': 'off'}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(random.random() * .1); q.kill(); q.wait(); kills += 1
         server, took = start(); slowest = max(slowest, took)
     over.set(); [t.join() for t in crew]; server.kill(); server.wait(); kills += 1; server, took = start()
+    # With nothing to do it is gone at once, and Linux can hold its port a little longer than that.
+    for i in range(16):
+        if i % 4: server.kill()
+        else: server.terminate()
+        server.wait(); kills += i % 4 > 0; server, took = start(); slowest = max(slowest, took)
     def ask(low):
         q = {'filter': {'query': f'@batch:[{low} TO {low + 4999}]', 'from': 'now-1d', 'to': 'now+1h'}, 'compute': [{'aggregation': 'count'}, {'aggregation': 'sum', 'metric': '@i'}], 'group_by': [{'facet': '@batch', 'limit': 5000}]}
         r = json.load(urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/api/v2/logs/analytics/aggregate', json.dumps(q).encode(), {'Authorization': 'Bearer ' + KEY}))); return {int(b['by']['@batch']): (b['computes']['c0'], b['computes']['c1']) for b in r['data']['buckets']}

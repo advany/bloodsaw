@@ -1,0 +1,393 @@
+/// Tests that stop the store at every step of its work on the disk, start it again, cut the power, and let the disk fail. The
+/// disk is one that Blood simulates: it remembers what was put there for good.
+namespace bloodsaw
+
+const NOON: i64 = 1_728_000_000_000_000_000
+const BATCH: u64 = 20
+
+/// What the sender of some lines heard, and whether everything was put on the disk for good since.
+priv struct Heard { name: str, yes: bool, safe: bool = false }
+
+priv fn send_batch(mut all: Vec<Heard>, name: str) needs { Store } {
+    let r: Option<u64> = try Store.add(std.text.join(["$name line $i" for i in 0..BATCH], "\n"), Delivery { kind: KIND_LINES, now: NOON })
+    all.push(Heard { name: name.clone(), yes: r is .Some(_) })
+}
+
+priv fn a_second_goes_by(mut all: Vec<Heard>) needs { Store } {
+    if (try Store.sync()).is_ok() { for i in 0..all.len() { all[i].safe = true } }
+}
+
+/// Lines in a table that is empty and in one that isn't, tables that become blocks, and more behind those.
+priv fn some_work(mut all: Vec<Heard>) needs { Store } {
+    send_batch(mut all, "alpha")
+    a_second_goes_by(mut all)
+    send_batch(mut all, "beta")
+    Store.flush(NOON) ?? ()
+    send_batch(mut all, "gamma")
+    send_batch(mut all, "delta")
+    a_second_goes_by(mut all)
+    Store.flush(NOON) ?? ()
+    send_batch(mut all, "epsilon")
+    a_second_goes_by(mut all)
+    send_batch(mut all, "zeta")
+}
+
+priv fn count_of(name: str) -> u64 needs { Store, std.sys.Fs, std.tasks.Tasks } {
+    let a: Option<Answer> = try answer(Question { filter: parse_search(name) ?? .All, from: 0, to: std.i64.MAX })
+    if a is .Some(x) { x.total } else { 999_999 }
+}
+
+/// What may be gone, or there without a yes.
+@derive(Copy, Eq)
+priv enum After {
+    /// The program was killed. Then a request can be there whose sender heard nothing.
+    Kill,
+    /// The power went. Then only counts what was on the disk for good.
+    Power,
+    /// Everything went on, so each sender heard how it is.
+    Nothing,
+}
+
+/// The batches that aren't as their sender heard. None is ever there for a part, or twice.
+priv fn what_is_wrong(all: Vec<Heard>, after: After) -> str needs { Store, std.sys.Fs, std.tasks.Tasks } {
+    let out = ""
+    for h in all {
+        let n = count_of(h.name)
+        let has_to_be = h.yes && (h.safe || after != .Power)
+        let may_be = h.yes || after != .Nothing
+        if has_to_be && n != BATCH || n != 0 && (n != BATCH || !may_be) { out.push(" ${h.name} has $n lines, yes ${h.yes}, safe ${h.safe}.") }
+    }
+    out
+}
+
+/// The first few things that are wrong, with where that was.
+priv fn note(mut wrong: Vec<str>, what: str, place: str) { if what.len() > 0 && wrong.len() < 6 { wrong.push("$place:$what") } }
+
+/// From this step on nothing works any more, as if the program was killed or the power went. 0 is never.
+priv fn stop_at(at: u64, before: bool) needs { std.sim.Disk } { let _: Option<std.sim.SimOut> = try std.sim.Disk.run(.Cut { at, before }) }
+
+priv fn steps_so_far() -> u64 needs { std.sim.Disk } {
+    let r: Option<std.sim.SimOut> = try std.sim.Disk.run(.CutState)
+    if r is .Some(x) && x is .Cut { edges, .. } { edges } else { 0 }
+}
+
+/// What wasn't on the disk for good can be gone, for a part or as a whole.
+priv fn cut_power(seed: u64) needs { std.sim.Disk } { let _: Option<std.sim.SimOut> = try std.sim.Disk.run(.CutCrash { seed }) }
+
+const ROOMS: [str; 2] = ["100000000000", "1000000000"]
+
+test "killed at every step, started again, and without power after that" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let wrong: Vec<str> = []
+        let tries: u64 = 0
+        for room in ROOMS {
+            let over = false
+            for at in 1..300u64 {
+                if over { break }
+                for way in 0..6u64 { provide { std.sim.SimDisk(), std.sys.SimFs, Room.Said("/room") } {
+                    std.sys.Fs.make_dir_all("/d")?
+                    std.sys.write_text("/room", room.clone())?
+                    let all: Vec<Heard> = []
+                    let place = "at step $at, way $way, room $room"
+                    provide { Store.Disk("/d") } {
+                        stop_at(at, way % 2 == 0)
+                        some_work(mut all)
+                        if steps_so_far() < at { over = true }
+                    }
+                    tries += 1
+                    let seed = at * 31 + way
+                    if way >= 4 {
+                        cut_power(seed)
+                        provide { Store.Disk("/d") } { note(mut wrong, what_is_wrong(all, .Power), "after a power cut $place") }
+                        continue
+                    }
+                    if way == 2 {
+                        // The next start is killed as well.
+                        stop_at(1 + std.hash.mix64(seed) % 12, seed % 2 == 0)
+                        let _: Option<()> = try { provide { Store.Disk("/d") } { a_second_goes_by(mut all) } }
+                    }
+                    stop_at(0, false)
+                    if way == 3 {
+                        // Or the disk fails once while it starts.
+                        let k = steps_so_far() + 1 + std.hash.mix64(seed) % 8
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: k, space: 0, meta_eio_at: k, read_eio_at: k, drop_dirty_on_sync_eio: true })
+                        let _: Option<()> = try { provide { Store.Disk("/d") } {
+                            send_batch(mut all, "eta")
+                            Store.flush(NOON) ?? ()
+                            send_batch(mut all, "theta")
+                            a_second_goes_by(mut all)
+                        } }
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    }
+                    provide { Store.Disk("/d") } {
+                        note(mut wrong, what_is_wrong(all, .Kill), "killed $place")
+                        a_second_goes_by(mut all)
+                        send_batch(mut all, "later")
+                        a_second_goes_by(mut all)
+                    }
+                    cut_power(seed)
+                    provide { Store.Disk("/d") } { note(mut wrong, what_is_wrong(all, .Power), "after a power cut long after it was killed $place") }
+                } }
+            }
+        }
+        assert std.text.join(wrong, "\n") == "" && tries > 200
+    }
+}
+
+test "a disk that fails once, and drops what it had taken" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let wrong: Vec<str> = []
+        for room in ROOMS { for at in 1..80u64 { for names in [false, true] { provide { std.sim.SimDisk(), std.sys.SimFs, Room.Said("/room") } {
+            std.sys.Fs.make_dir_all("/d")?
+            std.sys.write_text("/room", room.clone())?
+            let place = "when step $at fails, names $names, room $room"
+            let all: Vec<Heard> = []
+            provide { Store.Disk("/d") } {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: if names { 0 } else { at }, space: 0, meta_eio_at: if names { at } else { 0 }, drop_dirty_on_sync_eio: true })
+                some_work(mut all)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                note(mut wrong, what_is_wrong(all, .Nothing), "$place, at once")
+                a_second_goes_by(mut all)
+                note(mut wrong, if all[0].safe { "" } else { "nothing is safe" }, "$place, a second later")
+            }
+            provide { Store.Disk("/d") } { note(mut wrong, what_is_wrong(all, .Nothing), "$place, after a kill") }
+            cut_power(at)
+            provide { Store.Disk("/d") } { note(mut wrong, what_is_wrong(all, .Nothing), "$place, after a power cut") }
+        } } } }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "a disk that gets full at any point" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let wrong: Vec<str> = []
+        for size in 1..90u64 { provide { std.sim.SimDisk(), std.sys.SimFs, Room.Said("/room") } {
+            std.sys.Fs.make_dir_all("/d")?
+            std.sys.write_text("/room", ROOMS[size % 2].clone())?
+            let place = "with room for ${size * 50} bytes"
+            let all: Vec<Heard> = []
+            provide { Store.Disk("/d") } {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: size * 50 })
+                some_work(mut all)
+                note(mut wrong, what_is_wrong(all, .Nothing), "$place, at once")
+            }
+            // Killed, and started while the disk is still full.
+            provide { Store.Disk("/d") } {
+                note(mut wrong, what_is_wrong(all, .Nothing), "$place, after a kill")
+                send_batch(mut all, "eta")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                send_batch(mut all, "theta")
+                note(mut wrong, if all[all.len() - 1].yes { "" } else { "nothing is taken" }, "$place, and then room again")
+                a_second_goes_by(mut all)
+            }
+            cut_power(size)
+            provide { Store.Disk("/d") } { note(mut wrong, what_is_wrong(all, .Nothing), "$place, after a power cut") }
+        } }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "a log that got shorter isn't made longer again" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.tasks.PoolTasks, std.sim.SimDisk(), std.sys.SimFs, Room.Said("/room") } {
+        for soon in [true, false] {
+            let dir = "/d$soon"
+            std.sys.Fs.make_dir_all(dir)?
+            let all: Vec<Heard> = []
+            provide { Store.Disk(dir.clone()) } {
+                for name in ["alpha", "beta", "gamma"] { send_batch(mut all, name) }
+                let log = "$dir/logs/${std.sys.Fs.list("$dir/logs")?[0].name}"
+                let part = std.sys.Fs.read(log)?
+                part.truncate(part.len() / 2)
+                std.sys.Fs.write(log, part)?
+                if soon { send_batch(mut all, "delta") }
+                send_batch(mut all, "epsilon")
+                a_second_goes_by(mut all)
+                assert what_is_wrong(all, .Nothing) == "" && Store.totals().unsaved == 0 && Store.totals().blocks == 1
+            }
+            provide { Store.Disk(dir.clone()) } { assert what_is_wrong(all, .Nothing) == "" }
+        }
+    }
+}
+
+test "a block with more lines than its log is never thrown away" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let wrong: Vec<str> = []
+        for at in 1..70u64 { provide { std.sim.SimDisk(), std.sys.SimFs, Room.Said("/room") } {
+            std.sys.Fs.make_dir_all("/d")?
+            let all: Vec<Heard> = []
+            let part: Vec<u8> = []
+            provide { Store.Disk("/d") } {
+                for name in ["alpha", "beta", "gamma"] { send_batch(mut all, name) }
+                part = std.sys.Fs.read("/d/logs/00-1.log")?
+                Store.flush(NOON)?
+            }
+            // The disk dropped the end of the log, and didn't remove it. Then it can't read something while the store starts.
+            part.truncate(part.len() / 2)
+            std.sys.Fs.write("/d/logs/00-1.log", part)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at })
+            let _: Option<()> = try { provide { Store.Disk("/d") } { a_second_goes_by(mut all) } }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            provide { Store.Look("/d") } { note(mut wrong, what_is_wrong(all, .Nothing), "find, after read $at failed") }
+            provide { Store.Disk("/d") } { note(mut wrong, what_is_wrong(all, .Nothing), "after read $at failed") }
+        } }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "a request in a log that nobody can read any more" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.tasks.PoolTasks, std.sim.SimDisk(), std.sys.SimFs, Room.Said("/room") } {
+        // An older version took this line.
+        let odd = "{\"message\":\"odd\"${std.text.join([",\"a\":\"${word_of(i)}\"" for i in 0..66_000u64], "")}}"
+        for fails in [false, true] {
+            let dir = "/d$fails"
+            std.sys.Fs.make_dir_all("$dir/logs")?
+            std.sys.Fs.write("$dir/logs/00-1.log", log_record(odd, Delivery { kind: KIND_LINES, now: NOON }))?
+            let all: Vec<Heard> = []
+            provide { Store.Disk(dir.clone()) } {
+                assert Store.totals().lines == 0 && Store.totals().damaged > 500_000
+                if fails {
+                    stop_at(steps_so_far() + 1, true)
+                    Store.sync() ?? ()
+                    stop_at(0, false)
+                }
+                send_batch(mut all, "alpha")
+                a_second_goes_by(mut all)
+                assert all[0].safe
+                Store.flush(NOON)?
+            }
+            provide { Store.Disk(dir.clone()) } { assert what_is_wrong(all, .Nothing) == "" }
+        }
+    }
+}
+
+test "what was forgotten doesn't come back" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let left: u64 = 0
+        for at in 1..40u64 { provide { std.sim.SimDisk(), std.sys.SimFs, Room.Said("/room") } {
+            std.sys.Fs.make_dir_all("/d")?
+            let all: Vec<Heard> = []
+            provide { Store.Disk("/d") } {
+                send_batch(mut all, "alpha")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: at })
+                Store.flush(NOON) ?? ()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                // The block is there, and its log couldn't be removed.
+                if Store.totals().blocks == 1 { left += std.sys.Fs.list("/d/logs")?.len() }
+                Store.flush(NOON)?
+                assert Store.forget(day_of(NOON) + 1)? == 1 && count_of("alpha") == 0
+            }
+            provide { Store.Disk("/d") } { assert count_of("alpha") == 0 }
+        } }
+        assert left == 1
+    }
+}
+
+test "find sees everything, also with an older log that waits for room" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.tasks.PoolTasks, std.sim.SimDisk(), std.sys.SimFs, Room.Said("/room") } {
+        for (waits, last) in [(1u64, 4u64), (2, 11), (9, 11)] {
+            let dir = "/d$waits"
+            std.sys.Fs.make_dir_all(dir)?
+            let logs: Vec<Vec<u8>> = []
+            let gone = BlockRef { day: 0, info: BlockInfo {} }
+            let all: Vec<Heard> = []
+            let names = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda"]
+            provide { Store.Disk(dir.clone()) } {
+                for i in 1..last {
+                    send_batch(mut all, names[i])
+                    logs.push(std.sys.Fs.read("$dir/logs/00-$i.log")?)
+                    Store.flush(NOON)?
+                }
+                send_batch(mut all, names[0])
+                gone = Store.blocks(0, std.i64.MAX, [])[waits - 1]
+            }
+            // The block is gone, and its log is still there.
+            take_away(dir, gone)?
+            std.sys.Fs.write("$dir/logs/00-$waits.log", logs[waits - 1].clone())?
+            provide { Store.Look(dir.clone()) } { assert what_is_wrong(all, .Nothing) == "" }
+            provide { Store.Disk(dir.clone()) } { assert what_is_wrong(all, .Nothing) == "" && Store.totals().blocks == last - 1 }
+        }
+    }
+}
+
+/// How many lines each batch has now.
+priv fn count_each() -> Map<str, u64> needs { Store, std.sys.Fs, std.tasks.Tasks } {
+    let out: Map<str, u64> = Map.new()
+    let a: Option<Answer> = try answer(Question { from: 0, to: std.i64.MAX, lines: 10_000 })
+    if a is .Some(x) { for l in x.lines {
+        let name = l.get("message").split(" ")[0].clone()
+        let n = out.lookup(name) ?? 0
+        out.insert(name, n + 1)
+    } }
+    out
+}
+
+/// What is known about a batch: it has to be there, it must not be there, or it can be either until somebody looks.
+@derive(Copy, Eq)
+priv enum Fate { There, Gone, Open }
+
+priv struct Fated { name: str, fate: Fate, safe: bool = false }
+
+/// A store that is started again and again, and has an accident in every life: `lives` times for each of so many seeds.
+priv fn hard_life(seed: u64, mut wrong: Vec<str>) needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Room } fails { std.sys.IoError } {
+    let r = seed
+    let all: Vec<Fated> = []
+    std.sys.Fs.make_dir_all("/d")?
+    for life in 0..5u64 {
+        r = std.hash.mix64(r + 1)
+        std.sys.write_text("/room", ROOMS[r % 2].clone())?
+        // What goes wrong: nothing, everything from some step on, or one thing.
+        let accident = r >> 8 & 3
+        let at = steps_so_far() + 1 + (r >> 16) % 40
+        if accident == 1 { stop_at(at, r >> 12 & 1 == 0) } else if accident > 1 {
+            let kind = r >> 12 & 3
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: if kind == 0 { at } else { 0 }, space: 0, meta_eio_at: if kind == 1 { at } else { 0 }, read_eio_at: if kind == 2 { at } else { 0 }, short_write_at: if kind == 3 { at } else { 0 }, drop_dirty_on_sync_eio: true })
+        }
+        let first = all.len()
+        let _: Option<()> = try { provide { Store.Disk("/d") } {
+            for _ in 0..3 + (r >> 24) % 8 {
+                r = std.hash.mix64(r + 1)
+                match r % 5 {
+                    0 => Store.flush(NOON) ?? ()
+                    1 => if (try Store.sync()).is_ok() { for i in 0..all.len() { all[i].safe = true } }
+                    _ => {
+                        let name = word_of(all.len())
+                        let yes = (try Store.add(std.text.join(["$name line $i" for i in 0..BATCH], "\n"), Delivery { kind: KIND_LINES, now: NOON })).is_ok()
+                        all.push(Fated { name, fate: if yes { .There } else if accident == 1 { .Open } else { .Gone } })
+                    }
+                }
+            }
+            if accident != 1 {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                look_at_each(mut all, mut wrong, "seed $seed, in life $life")
+            }
+        } }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        r = std.hash.mix64(r + 1)
+        if r % 3 == 0 {
+            // What wasn't on the disk for good can be gone now.
+            for i in 0..all.len() { if !all[i].safe && (all[i].fate == .There || accident == 1 && i >= first) { all[i].fate = .Open } }
+            cut_power(r >> 8)
+        } else { stop_at(0, false) }
+        provide { Store.Disk("/d") } { look_at_each(mut all, mut wrong, "seed $seed, after life $life${if r % 3 == 0 { " and a power cut" } else { "" }}") }
+    }
+}
+
+priv fn look_at_each(mut all: Vec<Fated>, mut wrong: Vec<str>, place: str) needs { Store, std.sys.Fs, std.tasks.Tasks } {
+    let now = count_each()
+    for i in 0..all.len() {
+        let n = now.lookup(all[i].name) ?? 0
+        if n != 0 && n != BATCH || all[i].fate == .There && n == 0 || all[i].fate == .Gone && n > 0 { note(mut wrong, " ${all[i].name} has $n lines, safe ${all[i].safe}", place) }
+        if all[i].fate == .Open {
+            all[i].fate = if n == 0 { .Gone } else { .There }
+            all[i].safe = false
+        }
+    }
+}
+
+test "a store with a hard life" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let wrong: Vec<str> = []
+        for seed in 0..500u64 { provide { std.sim.SimDisk(), std.sys.SimFs, Room.Said("/room") } { hard_life(seed * 1_000, mut wrong)? } }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}

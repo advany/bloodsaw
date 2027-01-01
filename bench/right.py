@@ -223,10 +223,14 @@ def total(q, **more): b = ask('/api/v2/logs/analytics/aggregate', {'filter': {'q
 
 def start(*options):
     global server
-    server = subprocess.Popen([bin, *options, '--data', work + '/' + way.split()[0], '--port', str(port), '--keep', '0'], env={**os.environ, 'BLOODSAW_KEY': KEY, 'BLOODSAW_SEND_KEY': 'off'}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(200):
-        try: urllib.request.urlopen(f'http://127.0.0.1:{port}/health'); return
-        except OSError: time.sleep(.05)
+    said, t = work + '/said-' + way.split()[0], time.time()
+    server = subprocess.Popen([bin, *options, '--data', work + '/' + way.split()[0], '--port', str(port), '--keep', '0'], env={**os.environ, 'BLOODSAW_KEY': KEY, 'BLOODSAW_SEND_KEY': 'off'}, stdout=subprocess.DEVNULL, stderr=open(said, 'w'))
+    while time.time() - t < 60:
+        try: urllib.request.urlopen(f'http://127.0.0.1:{port}/health'); break
+        except OSError:
+            if server.poll() is not None: break
+            time.sleep(.05)
+    if time.time() - t > 5 or server.poll() is not None: print(f'The server {"ended with " + str(server.poll()) if server.poll() is not None else "needed " + str(round(time.time() - t)) + " seconds to start"} ({way}): {open(said).read()[-900:]}', flush=True)
 
 def read_all():
     """Every line with every field, as `bloodsaw find` writes them, next to what Python makes of the raw line."""

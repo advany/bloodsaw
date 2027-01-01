@@ -126,8 +126,8 @@ pub fn LineId.parse(s: str) -> Option<LineId> {
     let shard: Option<u64> = try std.num.parse_u64(p[1])
     let gen: Option<u64> = try std.num.parse_u64(p[2])
     let k: Option<u64> = try std.num.parse_u64(p[3])
-    // No line is from after the year 2222.
-    if (ts ?? 0) > 8_000_000_000_000_000_000 { return .None }
+    // No line is from after the year 2222, and no table has more lines.
+    if (ts ?? 0) > 8_000_000_000_000_000_000 || (k ?? 0) > MAX_ROWS { return .None }
     .Some(LineId { ts: ts?.to_i64(), shard: shard?, gen: gen?, k: k? })
 }
 
