@@ -3,7 +3,7 @@ python3 bench/right.py ./bloodsaw [folder with hdfs.log, tb.log and bluesky.json
 Python reads the raw lines, and knows nothing of columns, blocks or patterns. Words are cut by the `regex` module, which has
 Unicode's own rule for that (pip install regex). Without the folder, it only uses lines that it makes up.
 Bloodsaw answers three times: with the files imported, with their lines sent over HTTP, and after a kill -9."""
-import collections, concurrent.futures, datetime, ipaddress, itertools, json, math, os, random, re, shutil, signal, statistics, subprocess, sys, tempfile, time, urllib.request, uuid
+import collections, concurrent.futures, datetime, ipaddress, itertools, json, math, os, random, re, shutil, signal, statistics, subprocess, sys, tempfile, time, traceback, urllib.request, uuid
 import regex
 
 bin, folder, port, KEY = sys.argv[1], (sys.argv[2:] or [None])[0], int(os.environ.get('PORT', 7751)), 'key_right'
@@ -271,11 +271,12 @@ def ask_all():
     if v['different'] <= 200: check('lines in patterns, together', sum(p['count'] for p in v['patterns']) + v['silent'], len(lines))
     for p in v['patterns'][:40]: check(f'the search {p["search"][:60]}', ask('/api/view', {'query': p['search'], **ALL})['total'] >= p['count'], True)
 
-try:
-    way = 'imported'
+def imported():
+    global way; way = 'imported'
     for n in files: subprocess.run([bin, 'import', f'{work}/{n}', *(['--time-field', 'time_us'] if n == 'bluesky.json' else []), '--data', work + '/imported'], check=True, stderr=subprocess.DEVNULL)
     read_all(); start(); ask_all(); server.send_signal(signal.SIGTERM); server.wait()
-    way = 'sent'; start(); parts, at = [], 0
+def sent():
+    global way; way = 'sent'; start(); parts, at = [], 0
     for n, raw in files.items():
         # A line without a time takes that of the line before it, so every part starts with one that has a time.
         i = 0
@@ -287,6 +288,14 @@ try:
     with concurrent.futures.ThreadPoolExecutor(8) as crew: list(crew.map(lambda p: post(*p), parts))
     ask_all()
     read_all(); server.kill(); server.wait(); way = 'sent and killed'; start(); ask_all(); server.send_signal(signal.SIGTERM); server.wait(); read_all()
-    print(f'{len(lines):,} lines, {asked} questions, {len(wrong)} wrong. Python needed {took:.0f} s for its answers.')
-finally: server.kill(); server.wait(); shutil.rmtree(work)
-sys.exit(bool(wrong))
+
+# Both ways at the same time, the first one in a process of its own.
+child = os.fork(); port += not child
+try: (sent if child else imported)(); done = True
+except BaseException: done = False; traceback.print_exc()
+finally:
+    if server: server.kill(); server.wait()
+if not child: json.dump([asked, len(wrong)], open(work + '/imported.json', 'w')); sys.stdout.flush(); os._exit(not done)
+done = not os.waitpid(child, 0)[1] and done; a, w = json.load(open(work + '/imported.json')); shutil.rmtree(work)
+print(f'{len(lines):,} lines, {asked + a} questions, {len(wrong) + w} wrong. Python needed {took:.0f} s for its answers.' + ('' if done else ' IT STOPPED HALFWAY.'))
+sys.exit(not done or len(wrong) + w > 0)

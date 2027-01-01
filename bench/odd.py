@@ -138,6 +138,8 @@ try:
     over.wait(seconds); over.set(); [t.join() for t in crew]
     alive = server.poll() is None; counts = []
     if alive:
+        # Syslog is gathered for a moment before it counts.
+        time.sleep(1.5)
         try: counts.append(read_all()); server.send_signal(signal.SIGTERM); code = server.wait(60); server = start(); counts.append(read_all()); alive = code == 0
         except (http.client.HTTPException, OSError, ValueError) as e: alive = False; trouble.append(('reading it all back', repr(e)[:300]))
     statuses = {}; [statuses.__setitem__(s, statuses.get(s, 0) + n) for (_, s), n in seen.items()]
