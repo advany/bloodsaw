@@ -2,6 +2,8 @@
 
 An alert is a search, a number and some minutes: call me when more than 20 lines fit `service:shop status:error` in 5 minutes. Make one on the page **Alerts**, or let [your agent](ai-agents.md) do it.
 
+<picture><source media="(prefers-color-scheme: dark)" srcset="alerts-dark.png"><img src="alerts.png" alt="Two alerts of a made-up company. One of them is going off, because a cellar gets warm"></picture>
+
 Bloodsaw counts every 10 seconds. When there are more lines than you said, it calls your webhook once, and once more when it is over. If nobody answers, it tries again every 10 seconds until somebody does, also when the alert is over by then. The page says what is wrong.
 
 The webhook gets a `POST` with this:

@@ -62,13 +62,30 @@ Elasticsearch doesn't keep a field that is a text in one event and an object in 
 
 ## A billion lines
 
-[`copies.c`](copies.c) makes 90 copies of the Hadoop log, each with days and ids of its own: 1,005,806,610 lines, 142 GB. Bloodsaw took them from a pipe in BILTIME. They take BILSIZE.
+[`copies.c`](copies.c) makes 90 copies of the Hadoop log, each with days and ids of its own: 1,005,806,610 lines, 142 GB. Bloodsaw took them from a pipe in three and a half minutes. They take 5.8 GB, and it needs 12 MB of memory when nothing happens.
 
-BILTABLE
+| | |
+|---|---:|
+| The newest 50 lines | 2.4 ms |
+| How many lines have `exception`: 32 million | 67 ms |
+| The newest 50 lines with the id `blk_-1608999687637677321` | 42 ms |
+| How many lines have a word that is nowhere | 22 ms |
+| How many lines have `"received exception"`: 307,440 | 84 ms |
+| Lines by the day | 27 ms |
+| How many lines have a word that begins with `16089996876`: 1,345 | 248 ms |
+
+## Whole archives
+
+All of Spark and all of Thunderbird from Loghub, straight from their archives into `bloodsaw import`:
+
+| | Lines | Before | After | Took |
+|---|---:|---:|---:|---:|
+| Spark, a cluster that works out things | 33,236,604 | 2.9 GB | 62 MB | 4 seconds |
+| Thunderbird, a supercomputer | 211,212,192 | 32 GB | 657 MB | 48 seconds |
 
 ## Is it right?
 
-- **Answers:** [`right.py`](right.py) asks 1,101 questions about lines from Hadoop, a supercomputer, Bluesky and lines that it makes up, and works them out in plain Python from the raw files as well. It does so after an import, after sending, and after a `kill -9`. It also reads back every field of every line. All of it agrees.
+- **Answers:** [`right.py`](right.py) asks 1,131 questions about lines from Hadoop, a supercomputer, Bluesky and lines that it makes up, and works them out in plain Python from the raw files as well. It does so after an import, after sending, and after a `kill -9`. It also reads back every field of every line. All of it agrees.
 - **Crashes:** [`crash.py`](crash.py) kills Bloodsaw while eight senders pour lines in. After 25 kills in 30 seconds, all 10.4 million lines that were confirmed were there. No request was there for a part.
 - **A full disk:** [`full.py`](full.py) fills a disk to the last byte. Senders hear within a third of a second that they should try later, everything that was confirmed is there, and with more room it goes on.
 - **Odd requests:** [`odd.py`](odd.py) sends tens of thousands of requests that no program would send, to every address.

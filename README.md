@@ -27,7 +27,7 @@
 ./bloodsaw demo
 ```
 
-Midnight Grocer, a made-up shop, has a bad night. It takes three seconds to make up 860,000 lines, and the page shows what went wrong. There is no download yet: [build it](docs/build.md) first.
+Midnight Grocer, a made-up shop, has a bad night. It takes three seconds to make up a million lines, and the page shows what went wrong. There is no download yet: [build it](docs/build.md) first.
 
 ## What it takes
 
@@ -40,7 +40,7 @@ The same 11 million lines of a Hadoop file system, in four homes for logs on the
 | Memory when nothing happens | **9 MB** | 16 MB | 4.8 GB | 1.1 GB |
 | Ten questions, all together | **0.05 s** | 0.63 s | 0.44 s | 29 s |
 
-In a billion lines, it counts a common word in 62 ms and finds an id in 44 ms. They take 5.6 GB, and were 142 GB.
+In a billion lines, it counts a common word in 67 ms and finds an id in 42 ms. They take 5.8 GB, and were 142 GB.
 
 **Where others win:** Elasticsearch keeps a list of all words. So it finds a word with a star, such as `16089*`, six times faster, and counts the lines with a certain address four times faster. In JSON events, VictoriaLogs counts groups and people up to twice as fast, Elasticsearch finds who came first more than twice as fast, and both can go on working with the results. Elasticsearch, Loki and VictoriaLogs also grow over many machines, and Bloodsaw doesn't. [How we measured](bench/README.md)
 

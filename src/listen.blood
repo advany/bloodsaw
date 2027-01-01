@@ -367,19 +367,20 @@ priv fn read_on(mut r: Read, known: bool, note: str, about: str, quiet: bool) ->
     }
     // Another file has the name now. The end of the old one comes first, and then those that came and went since.
     let others = rotated(r)
-    let after = r.time
+    let from: u64 = 0
+    while from < others.len() && others[from].time <= r.time { from += 1 }
     if others.find_index({ o => o.inode == r.inode }) is .Some(i) {
         if others[i].len > r.at {
             let old = std.sys.Fs.open(others[i].path, .Read)?
             defer std.sys.Fs.close_quiet(move old)
             return take_more(old, mut r, std.sys.Fs.stat_fd(old)?, note, about, true)?
         }
-        after = others[i].time
+        from = i + 1
     } else { std.sys.Stdio.eprintln("${r.path} is a new file, and the one before it is gone or packed. Its last lines may be missing.") }
     let next: Read = Read { path: r.path.clone(), inode: st.inode, at: 0, time: 0 }
     // The oldest that is newer than what was read. It only counts if its name says that it had this one's place.
-    for o in others { if o.time > after && o.inode != r.inode && o.inode != st.inode && is_rotation(last_name(o.path), last_name(r.path)) {
-        next = Read { path: r.path.clone(), inode: o.inode, at: 0, time: after }
+    for o in others.view_of()[from..] { if o.inode != st.inode && is_rotation(last_name(o.path), last_name(r.path)) {
+        next = Read { path: r.path.clone(), inode: o.inode, at: 0, time: o.time }
         break
     } }
     r = next
@@ -421,17 +422,36 @@ priv fn rotated(r: Read) -> Vec<Old> needs { std.sys.Fs } {
         let .Some(x) = st else { continue }
         if x.kind is .File && (x.inode == r.inode || is_rotation(e.name, name)) { out.push(Old { path, inode: x.inode, len: x.len, time: x.modified.ns }) }
     }
-    out.sort_by { a, b => a.time.cmp(b.time).then(a.path.cmp(b.path)) }
+    // Some systems only look at the clock every few milliseconds. Of two files with the same time, the one with the larger
+    // number is older.
+    out.sort_by { a, b => a.time.cmp(b.time).then(place_of(last_name(b.path), name).cmp(place_of(last_name(a.path), name))).then(a.path.cmp(b.path)) }
     out
+}
+
+/// The number in a name such as `app.log.2`, or 0 if it has a date.
+priv fn place_of(file: str, name: str) -> u64 {
+    let n: u64 = 0
+    let digits: u64 = 0
+    let b: [u8] = middle_of(file, name)
+    for c in b { if c >= '0' && c <= '9' {
+        digits += 1
+        if digits > 5 { return 0 }
+        n = n * 10 + (c - '0').to_u64()
+    } }
+    n
+}
+
+/// What a file has in its name besides that of another one: `.1` for `app.log.1` and for `app.1.log`.
+priv fn middle_of(file: str, name: str) -> str {
+    let cut = name.rfind(".") ?? name.len()
+    let (stem, end) = (name[..cut].clone(), name[cut..].clone())
+    if file.starts_with(name) { file[name.len()..].clone() } else if end.len() > 0 && file.len() > name.len() && file.starts_with(stem) && file.ends_with(end) { file[stem.len()..file.len() - end.len()].clone() } else { "" }
 }
 
 /// Whether a file had the name of another one before: `app.log.1`, `app.log-20270101` and `app.1.log` for `app.log`.
 priv fn is_rotation(file: str, name: str) -> bool {
-    let cut = name.rfind(".") ?? name.len()
-    let (stem, end) = (name[..cut].clone(), name[cut..].clone())
-    let middle = if file.starts_with(name) { file[name.len()..].clone() } else if end.len() > 0 && file.len() > name.len() && file.starts_with(stem) && file.ends_with(end) { file[stem.len()..file.len() - end.len()].clone() } else { "" }
     let digits = false
-    let b: [u8] = middle
+    let b: [u8] = middle_of(file, name)
     for c in b { if c >= '0' && c <= '9' { digits = true } else if c != '.' && c != '-' && c != '_' && c != ':' && c != 'T' && c != 'Z' { return false } }
     digits && !(b[0] >= '0' && b[0] <= '9')
 }
@@ -510,6 +530,7 @@ priv fn old_time(ts: i64) -> str {
 test "names of files after a rotation" {
     for (file, yes) in [("app.log.1", true), ("app.log-20270101", true), ("app.log.2027-01-01T10:00:00Z", true), ("app.1.log", true), ("app-2027-01-01.log", true), ("app.log", false), ("app.log.1.gz", false), ("app-error.log", false), ("app2.log", false), ("other.log", false), ("app.log.old", false), ("app.log.", false)] { assert is_rotation(file, "app.log") == yes }
     assert is_rotation("syslog.1", "syslog") && !is_rotation("syslog2", "syslog")
+    assert place_of("app.log.12", "app.log") == 12 && place_of("app.1.log", "app.log") == 1 && place_of("app.log-20270101", "app.log") == 0
 }
 
 test "a file is followed over a restart and a rotation" {
@@ -542,6 +563,7 @@ test "a file is followed over a restart and a rotation" {
             std.sys.Fs.rename(log, "$dir/app.1.log")?
             std.sys.write_text(log, "e\nno end")?
             std.sys.write_text("$dir/app-error.log", "not ours\n")?
+            for f in ["$dir/app.2.log", "$dir/app.1.log", log.clone()] { std.sys.Fs.set_times(f, .Now, .At { value: std.time.Timestamp { ns: 1_900_000_000_000_000_000 } })? }
             while read_on(mut r, true, note, "", false)? {}
             assert Store.totals().lines == 8
             // After a while, a line counts without its end too.
