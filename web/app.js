@@ -17,7 +17,7 @@ const get = async (path, body) => {
   const j = exact(await r.text()); if (!r.ok) throw new Error(j.errors?.[0] ?? r.statusText); return j;
 };
 /** Reads JSON. A browser rounds very long numbers, and an id with another end is another id, so those stay text: {'=': '1234567890123456789'}. */
-const exact = text => JSON.parse(text.replace(/"(?:[^"\\]|\\.)*"|-?(?:\d{16,}(?:\.\d+)?|\d+\.\d{16,})(?:[eE][+-]?\d+)?/g, m => m[0] === '"' ? m : `{"=":"${m}"}`));
+const exact = text => JSON.parse(text.replace(/"[^"\\]*(?:\\.[^"\\]*)*"|-?(?:\d{16,}(?:\.\d+)?|\d+\.\d{16,})(?:[eE][+-]?\d+)?/g, m => m[0] === '"' ? m : `{"=":"${m}"}`));
 const json = v => v?.['='] ?? (Array.isArray(v) ? `[${v.map(json).join(', ')}]` : v && typeof v === 'object' ? `{${Object.entries(v).map(([k, x]) => `${JSON.stringify(k)}: ${json(x)}`).join(', ')}}` : JSON.stringify(v));
 const plain = v => typeof v === 'string' ? v : json(v);
 
@@ -46,7 +46,8 @@ addEventListener('popstate', () => { read(); draw(); });
 /** The parts of a search, as they were typed: words, fields and what stands between brackets. */
 const parts = q => q.match(/-?(?:\\.|[^\s"()\\]|"(?:[^"\\]|\\.)*"|\((?:[^()"]|"(?:[^"\\]|\\.)*")*\))+/g) ?? [];
 const quote = v => /^[\w.\-/@]+$/.test(v) && !/^-/.test(v) ? v : `"${v.replace(/["\\]/g, '\\$&')}"`;
-const term = (field, value) => `${field.replace(/[\s()":\\*?]/g, '\\$&')}:${quote(plain(value))}`;
+const named = field => field.replace(/[\s()":\\*?]/g, '\\$&') + ':';
+const term = (field, value) => named(field) + quote(plain(value));
 const has = t => parts(state.q).includes(t);
 const toggle = t => { const opposite = t.startsWith('-') ? t.slice(1) : '-' + t, all = parts(state.q).filter(x => x !== opposite); go({ q: (all.includes(t) ? all.filter(x => x !== t) : [...all, t]).join(' ') }); };
 
@@ -58,7 +59,7 @@ function searchBar() {
   const show = () => {
     const [, , w] = word(), colon = w.indexOf(':'), known = Object.fromEntries((last?.facets ?? []).map(f => [f.field, f.values]));
     if (colon > 0 && known[w.slice(0, colon)]) list = known[w.slice(0, colon)].filter(v => plain(v[0]).toLowerCase().startsWith(w.slice(colon + 1).toLowerCase())).slice(0, 8).map(v => [term(w.slice(0, colon), v[0]), short(v[1])]);
-    else if (w && colon < 0) list = fields.filter(f => f[0].toLowerCase().includes(w.toLowerCase()) && f[0] !== 'message').slice(0, 8).map(f => [f[0] + ':', short(f[1])]); else list = [];
+    else if (w && colon < 0) list = fields.filter(f => f[0].toLowerCase().includes(w.toLowerCase()) && f[0] !== 'message').slice(0, 8).map(f => [named(f[0]), short(f[1])]); else list = [];
     hints.replaceChildren(...list.map(([t, n], i) => h('button', { type: 'button', role: 'option', 'aria-selected': String(i === at), onmousedown: e => { e.preventDefault(); take(i); } }, h('span', {}, t), h('span', {}, n))));
     hints.hidden = !list.length;
   };

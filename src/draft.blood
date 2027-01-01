@@ -52,6 +52,9 @@ pub struct Draft {
     priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
     priv trace: u64 = 0
     priv span: u64 = 0
+    /// Tags that aren't written yet: name and value, each with its length in front. And how many.
+    priv waiting: Vec<u8> = []
+    priv waiting_tags: u64 = 0
 }
 
 /// Whether the line itself said when it was written.
@@ -65,12 +68,15 @@ pub fn Draft.start(mut d: Draft, mut t: Table) {
     d.said = ""
     d.timed = false
     d.own = 0
+    d.waiting.clear()
+    d.waiting_tags = 0
     d.coarse = false
     d.more.clear()
 }
 
 /// Finishes the line. One without anything in it is taken away again.
 pub fn Draft.finish(mut d: Draft, mut t: Table) {
+    d.write_tags(mut t)
     if d.more.len() > 0 {
         d.more.push_byte('}')
         let col = t.column(d.prev, "@more")
@@ -151,14 +157,7 @@ priv fn Draft.is_span(mut d: Draft, mut t: Table, text: [u8]) -> bool {
 }
 
 /// Tags as Datadog writes them: `env:prod,team:web,urgent`.
-pub fn Draft.tags(mut d: Draft, mut t: Table, text: [u8]) {
-    let n: u64 = 0
-    for c in text { if c == ',' { n += 1 } }
-    // With very many of them, all values of a name are gathered first. A list that grows one by one would take room for
-    // every step.
-    let names: Vec<str> = []
-    let lists: Map<str, Vec<str>> = Map.new()
-    let known: Set<str> = Set.new()
+pub fn Draft.tags(mut d: Draft, text: [u8]) {
     let at: u64 = 0
     while at < text.len() {
         let end = std.bytes.find_byte(text, at, text.len(), ',')
@@ -166,30 +165,73 @@ pub fn Draft.tags(mut d: Draft, mut t: Table, text: [u8]) {
         at = end + 1
         if tag.len() == 0 { continue }
         let colon = std.bytes.find_byte(tag, 0, tag.len(), ':')
-        let named = colon < tag.len() && colon > 0
-        if n < 40 {
-            if named { d.tag(mut t, tag[..colon], tag[colon + 1..]) } else { d.tag(mut t, "tags", tag) }
-            continue
-        }
-        if !known.insert(std.text.from_utf8_lossy(tag)) { continue }
-        let own = named && !is_taken(tag[..colon])
-        if named && !own && column_of(tag[..colon]) != NO_COLUMN && !t.has(column_of(tag[..colon])) {
-            d.tag(mut t, tag[..colon], tag[colon + 1..])
-            continue
-        }
-        let name = if own { std.text.from_utf8_lossy(tag[..colon]) } else { "tags" }
-        let value = std.text.from_utf8_lossy(if own { tag[colon + 1..] } else { tag })
-        if lists.get_view(name) is .None {
+        if colon == tag.len() || colon == 0 { d.tag("tags", tag) } else { d.tag(tag[..colon], tag[colon + 1..]) }
+    }
+}
+
+/// One tag. If the line has it already with another value, it gets both. It is written when the line is finished.
+pub fn Draft.tag(mut d: Draft, name: [u8], value: [u8]) {
+    d.waiting_tags += 1
+    push_len(mut d.waiting, name.len())
+    d.waiting.push_bytes(name)
+    push_len(mut d.waiting, value.len())
+    d.waiting.push_bytes(value)
+}
+
+/// A label that names the service or the host. A second one that says something else stays a tag.
+pub fn Draft.label(mut d: Draft, mut t: Table, col: u64, name: [u8], value: [u8]) { if !t.has(col) || t.says(col, value) { d.fixed(mut t, col, value) } else { d.tag(name, value) } }
+
+/// Whether nothing was said about the line yet.
+pub fn Draft.is_blank(d: Draft, t: Table) -> bool { d.waiting_tags == 0 && t.is_blank() }
+
+/// Writes the tags of the line.
+priv fn Draft.write_tags(mut d: Draft, mut t: Table) {
+    if d.waiting_tags == 0 { return }
+    let all = std.mem.take(mut d.waiting)
+    let at: u64 = 0
+    if d.waiting_tags < 40 { while at < all.len() {
+        let (a, b) = next_tag(all, mut at)
+        d.put_tag(mut t, all[a.0..a.1], all[b.0..b.1])
+    } } else {
+        // With very many of them, all values of a name are gathered first. A list that grows one by one would take room for
+        // every step.
+        let names: Vec<str> = []
+        let lists: Map<str, Vec<str>> = Map.new()
+        let known: Set<str> = Set.new()
+        while at < all.len() {
+            let (a, b) = next_tag(all, mut at)
+            let key = all[a.0..a.1]
+            let name = std.text.from_utf8_lossy(key)
+            let value = std.text.from_utf8_lossy(all[b.0..b.1])
+            if !known.insert("${name.len()} $name$value") { continue }
+            if column_of(key) != NO_COLUMN && !t.has(column_of(key)) {
+                d.put_tag(mut t, key, value)
+                continue
+            }
             // There is room for so many names, and no more.
-            if t.cols.len() + names.len() + 1 >= MAX_COLUMNS && name != "tags" && t.find(name) is .None {
+            if is_taken(key) || lists.get_view(name) is .None && t.cols.len() + names.len() + 1 >= MAX_COLUMNS && name != "tags" && t.find(name) is .None {
+                value = "$name:$value"
                 name = "tags"
-                value = std.text.from_utf8_lossy(tag)
             }
             if lists.get_view(name) is .None { names.push(name.clone()) }
+            let _ = lists.update_or_insert(name, { => [value.clone()] }, { mut l => l.push(value.clone()) })
         }
-        let _ = lists.update_or_insert(name, { => [value.clone()] }, { mut l => l.push(value.clone()) })
+        for name in names { d.tag_list(mut t, name, lists.lookup(name) ?? []) }
     }
-    for name in names { d.tag_list(mut t, name, lists.lookup(name) ?? []) }
+    all.clear()
+    d.waiting = all
+    d.waiting_tags = 0
+}
+
+/// Where the next name and the next value are.
+priv fn next_tag(b: [u8], mut at: u64) -> ((u64, u64), (u64, u64)) {
+    let n = read_len(b, mut at)
+    let name = (at, at + n)
+    at += n
+    let v = read_len(b, mut at)
+    let value = (at, at + v)
+    at += v
+    (name, value)
 }
 
 const TAKEN: [str; 7] = ["service", "source", "host", "status", "message", "trace_id", "span_id"]
@@ -207,7 +249,7 @@ priv fn column_of(name: [u8]) -> u64 { if std.bytes.eq(name, "service") { COL_SE
 /// A tag with many values.
 priv fn Draft.tag_list(mut d: Draft, mut t: Table, name: str, values: Vec<str>) {
     if values.len() == 0 { return }
-    d.tag(mut t, name, values[0])
+    d.put_tag(mut t, name, values[0])
     if values.len() == 1 { return }
     let at = t.column(d.prev, name)
     let out = std.bytes.Bytes.new()
@@ -225,8 +267,7 @@ priv fn Draft.tag_list(mut d: Draft, mut t: Table, name: str, values: Vec<str>) 
     t.put(at, TAG_JSON, out)
 }
 
-/// One tag. If the line has it already with another value, it gets both.
-pub fn Draft.tag(mut d: Draft, mut t: Table, key: [u8], value: [u8]) {
+priv fn Draft.put_tag(mut d: Draft, mut t: Table, key: [u8], value: [u8]) {
     let name: [u8] = key
     // Names that mean something else already.
     let col = column_of(name)
@@ -239,7 +280,7 @@ pub fn Draft.tag(mut d: Draft, mut t: Table, key: [u8], value: [u8]) {
         let whole = name.to_vec()
         whole.push(':')
         whole.push_bytes(value)
-        d.tag(mut t, "tags", whole)
+        d.put_tag(mut t, "tags", whole)
         return
     }
     let at = t.column(d.prev, name)
@@ -858,7 +899,7 @@ test "tags, and the same one twice" {
     let d = Draft { now: 5 }
     d.start(mut t)
     d.fixed(mut t, COL_SERVICE, "web")
-    d.tags(mut t, "env:prod, team:a,team:b,team:a,urgent,service:other,url:http://x")
+    d.tags("env:prod, team:a,team:b,team:a,urgent,service:other,url:http://x")
     d.sender_status("error")
     d.message(mut t, "hello")
     d.finish(mut t)
@@ -870,12 +911,18 @@ test "very many tags at once" {
     let t = Table.new()
     let d = Draft { now: 5 }
     d.start(mut t)
-    d.tags(mut t, text)
+    d.tags(text)
     d.finish(mut t)
     assert t.size < 4_000_000 && t.cols.len() <= MAX_COLUMNS + 1
     let all = line_text(t, 0)
     for part in ["\"8999\"", "service=s0", "\"service:s9999\"", "\"x9999\"", "c0=1"] { assert all.contains(part) }
     assert all.contains("\"c9999:1\"") || all.contains("c9999=1")
+    // One by one, as labels of Loki.
+    let u = Table.new()
+    d.start(mut u)
+    for i in 0..10_000u64 { d.tag("b", "${i / 2}") }
+    d.finish(mut u)
+    assert u.size < 1_000_000 && line_text(u, 0).starts_with("b=[\"0\",\"1\",\"2\",") && line_text(u, 0).ends_with("\"4999\"] status=info")
 }
 
 test "two names for the same, and what the sender says" {

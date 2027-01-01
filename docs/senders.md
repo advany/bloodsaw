@@ -102,6 +102,8 @@ bloodsaw import old.log --service web --host web-1                    # a whole 
 curl -H "Authorization: Bearer send_…" --data-binary @app.log "http://logs:7700/lines?service=web"
 ```
 
+`--follow` counts a line once it has its end. After a rotation it looks at the old file for another minute, and then its last line counts too.
+
 A line can be text or JSON. In the address of `/lines` you can give `service`, `hostname`, `ddsource`, `ddtags`, `time_field` and `zone`.
 
 ## What becomes of a line

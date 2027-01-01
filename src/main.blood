@@ -314,11 +314,13 @@ priv fn look_after(stop: std.sync.Atomic<bool>, o: Options) needs { Store, std.s
 }
 
 priv fn watch(stop: std.sync.Atomic<bool>) needs { Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } {
-    let n: u64 = 0
+    let last = std.perf.now_ns()
     while !stop.load(.Relaxed) {
-        std.tasks.sleep(std.time.millis(1000)) ?? return
-        n += 1
-        if n % EVERY == 0 { check_alerts(std.time.wall_ns()) }
+        std.tasks.sleep(std.time.millis(500)) ?? return
+        // A webhook that hangs takes some of these seconds, and the next look is on time all the same.
+        if std.perf.now_ns() - last < EVERY * 1_000_000_000 { continue }
+        last = std.perf.now_ns()
+        check_alerts(std.time.wall_ns())
     }
 }
 

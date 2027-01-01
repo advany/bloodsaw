@@ -67,7 +67,7 @@ pub fn read_delivery(mut t: Table, body: [u8], d: Delivery) fails { Refused } {
             KIND_LOKI => read_loki(mut t, mut line, b)?
             KIND_SPLUNK => read_splunk(mut t, mut line, b, d.extra)?
             KIND_SPLUNK_RAW => {
-                only_params(d.extra, ["host", "source", "sourcetype", "index", "channel", "service", "time_field", "zone", "token"])?
+                only_params(d.extra, ["host", "source", "sourcetype", "index", "time", "channel", "service", "time_field", "zone", "token"])?
                 read_lines(mut t, mut line, b, d.extra, d.kind)?
             }
             KIND_LINES => {
@@ -162,10 +162,10 @@ priv fn datadog_line(mut t: Table, mut line: Draft, mut p: std.json.Pull, extra:
             4 => line.fixed(mut t, COL_HOST, v)
             5 => line.fixed(mut t, COL_SERVICE, v)
             6 => line.fixed(mut t, COL_SOURCE, v)
-            _ => line.tags(mut t, v)
+            _ => line.tags(v)
         }
     }
-    if !t.is_blank() && extra.len() > 0 { said_in_address(mut t, mut line, extra) }
+    if !line.is_blank(t) && extra.len() > 0 { said_in_address(mut t, mut line, extra) }
     line.finish(mut t)
 }
 
@@ -174,7 +174,7 @@ priv fn said_in_address(mut t: Table, mut line: Draft, extra: str) {
     line.fixed(mut t, COL_SERVICE, param(extra, "service"))
     line.fixed(mut t, COL_SOURCE, param(extra, "ddsource"))
     line.fixed(mut t, COL_HOST, param(extra, "hostname"))
-    line.tags(mut t, param(extra, "ddtags"))
+    line.tags(param(extra, "ddtags"))
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -193,6 +193,7 @@ priv fn read_lines(mut t: Table, mut line: Draft, b: [u8], extra: str, kind: u8)
     let file = param(extra, "file")
     let from_splunk = if splunk { param(extra, "source") } else { "" }
     let index = if splunk { param(extra, "index") } else { "" }
+    let time = if splunk { param(extra, "time") } else { "" }
     if source.len() == 0 { source = param(extra, if splunk { "sourcetype" } else { "source" }) }
     if host.len() == 0 { host = param(extra, "host") }
     if tags.len() == 0 { tags = param(extra, "tags") }
@@ -202,6 +203,7 @@ priv fn read_lines(mut t: Table, mut line: Draft, b: [u8], extra: str, kind: u8)
     line.zone = zone_param(extra)?
     let start = t.rows()
     let last = line.now
+    if time.len() > 0 { last = std.num.min(time_of_digits(time) ?? fail wrong("time is a number of seconds since 1970, and not $time"), line.now + DAY_NS) }
     let known = false
     let at: u64 = 0
     while at < b.len() {
@@ -215,8 +217,8 @@ priv fn read_lines(mut t: Table, mut line: Draft, b: [u8], extra: str, kind: u8)
         line.fixed(mut t, COL_SERVICE, service)
         line.fixed(mut t, COL_SOURCE, source)
         line.fixed(mut t, COL_HOST, host)
-        if tags.len() > 0 { line.tags(mut t, tags) }
-        if file.len() > 0 { line.tag(mut t, "filename", file) }
+        if tags.len() > 0 { line.tags(tags) }
+        if file.len() > 0 { line.tag("filename", file) }
         if from_splunk.len() > 0 { line.field(mut t, "splunk.source", TAG_STR, from_splunk) }
         if index.len() > 0 { line.field(mut t, "splunk.index", TAG_STR, index) }
         if line.has_time() {
@@ -241,8 +243,8 @@ priv fn resource_field(mut t: Table, mut line: Draft, key: [u8], tag: u8, text: 
     match std.bytes.to_str(key) ?? "" {
         "service.name" => line.fixed(mut t, COL_SERVICE, text)
         "host.name" => line.fixed(mut t, COL_HOST, text)
-        "deployment.environment" | "deployment.environment.name" => line.tag(mut t, "env", text)
-        "service.version" => line.tag(mut t, "version", text)
+        "deployment.environment" | "deployment.environment.name" => line.tag("env", text)
+        "service.version" => line.tag("version", text)
         _ => line.field(mut t, key, tag, text)
     }
 }
@@ -690,10 +692,10 @@ priv fn read_bulk(mut t: Table, mut line: Draft, b: [u8], named: str) fails { st
 /// Labels are tags here. A few have a place of their own.
 priv fn loki_label(mut t: Table, mut line: Draft, key: str, value: str) {
     match key {
-        "service" | "service_name" => line.fixed(mut t, COL_SERVICE, value)
-        "host" | "hostname" | "node_name" => line.fixed(mut t, COL_HOST, value)
-        "level" | "detected_level" | "severity" => if known_status(value) is .Some(s) { line.sender_status(s) } else if value != "unknown" { line.tag(mut t, key, value) }
-        _ => line.tag(mut t, key, value)
+        "service" | "service_name" => line.label(mut t, COL_SERVICE, key, value)
+        "host" | "hostname" | "node_name" => line.label(mut t, COL_HOST, key, value)
+        "level" | "detected_level" | "severity" => if known_status(value) is .Some(s) { line.sender_status(s) } else if value != "unknown" { line.tag(key, value) }
+        _ => line.tag(key, value)
     }
 }
 
@@ -1037,6 +1039,11 @@ test "files with times in another zone, and packed files" {
     // A name that nobody knows, and those of Splunk.
     assert lines_from(KIND_LINES, "x", "service=a&servise=b")[0].starts_with("400: Bloodsaw doesn't know servise") && lines_from(KIND_LINES, "x", "service=a&host=h&tags=b:c&source=s") == ["b=c host=h message=x service=a source=s status=info"]
     assert lines_from(KIND_SPLUNK_RAW, "x", "index=main&source=/a.log&sourcetype=st&host=h") == ["@splunk.index=main @splunk.source=/a.log host=h message=x source=st status=info"]
+    let timed = Table.new()
+    read_delivery(mut timed, "no time\n2026-12-31T09:00:00Z one", Delivery { kind: KIND_SPLUNK_RAW, now: 1_798_711_872_000_000_000, extra: "time=1798711000.5" })?
+    assert timed.ts[1] == 1_798_707_600_000_000_000 && lines_from(KIND_SPLUNK_RAW, "x", "time=soon")[0].starts_with("400: time is")
+    read_delivery(mut timed, "no time", Delivery { kind: KIND_SPLUNK_RAW, now: 1_798_711_872_000_000_000, extra: "time=1798711000.5" })?
+    assert timed.ts[2] == 1_798_711_000_500_000_000
     assert lines_from(KIND_LINES, [0x1f, 0x8b, 8, 0, 0, 0], "")[0].starts_with("400") && lines_from(KIND_LINES, "BZh is no file", "").len() == 1
 }
 

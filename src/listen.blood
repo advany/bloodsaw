@@ -6,7 +6,9 @@ const LONGEST: u64 = 256 * 1024
 /// Messages are gathered for this long, or until there are this many bytes.
 const GATHER_NS: u64 = 200_000_000
 const GATHER_BYTES: u64 = 512 * 1024
-const MOST_SENDERS: u64 = 1024
+const MOST_SENDERS: u64 = 4096
+/// A connection that says nothing for this long can make room for another one.
+const IDLE_NS: u64 = 60_000_000_000
 
 const UDP: u64 = 1
 const TCP: u64 = 2
@@ -161,6 +163,16 @@ priv fn Gathered.add(mut g: Gathered, zone: i64, m: [u8]) {
     g.parts.push((zone, move one))
 }
 
+/// Adds messages that have their length in front.
+priv fn Gathered.add_all(mut g: Gathered, mut zones: Zones, b: [u8], now: i64, here: i64) {
+    let at: u64 = 0
+    while at < b.len() {
+        let len = read_len(b, mut at)
+        g.add(zones.zone_of(b[at..at + len], now, here), b[at..at + len])
+        at += len
+    }
+}
+
 /// Where a part of the messages ends that fits in one request, however short they are.
 priv fn some_messages(b: [u8]) -> u64 {
     let at: u64 = 0
@@ -257,13 +269,23 @@ priv fn listen_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16, note: 
                     let next: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(tcp)
                     let .Some(client) = move next else { break }
                     if inbox.len() >= MOST_SENDERS {
-                        // The one that was silent for the longest time makes room. It can come back.
+                        // The one that was silent for the longest time makes room, if that was long enough. It can come back.
                         let oldest: (i32, u64) = (0, std.u64.MAX)
                         inbox.for_each({ fd, talk => if talk.heard < oldest.1 { oldest = (fd, talk.heard) } })
+                        if std.perf.now_ns() - oldest.1 < IDLE_NS {
+                            std.sys.Net.close_quiet(move client)
+                            continue
+                        }
                         if inbox.remove(oldest.0) is .Some(talk) {
-                            if talk.bytes.len() > 0 { g.add(zones.zone_of(talk.bytes, now, here), talk.bytes) }
+                            let old = std.os.from_raw(oldest.0)
+                            // It may have said something just now.
+                            while (try std.sys.Net.recv_upto(old, mut talk.bytes, 262_144)) is .Ok(n) && n > 0 && talk.bytes.len() < 4_000_000 {}
+                            talk.bytes.push_byte('\n')
+                            cut.clear()
+                            let _ = cut_messages(talk.bytes, mut cut)
+                            g.add_all(mut zones, cut, now, here)
                             std.sys.Poll.deregister(mut poll, oldest.0) ?? ()
-                            std.sys.Net.close_quiet(move std.os.from_raw(oldest.0))
+                            std.sys.Net.close_quiet(move old)
                         }
                     }
                     let fd = std.os.into_raw(move client)
@@ -281,13 +303,7 @@ priv fn listen_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16, note: 
                 cut.clear()
                 let done = cut_messages(talk.bytes, mut cut)
                 talk.bytes.consume(done)
-                let at: u64 = 0
-                while at < cut.len() {
-                    let len = read_len(cut, mut at)
-                    let m = cut.view_of()[at..at + len]
-                    g.add(zones.zone_of(m, now, here), m)
-                    at += len
-                }
+                g.add_all(mut zones, cut, now, here)
                 if over {
                     std.sys.Poll.deregister(mut poll, fd) ?? ()
                     std.sys.Net.close_quiet(move f)
@@ -314,15 +330,19 @@ priv fn listen_syslog(stop: std.sync.Atomic<bool>, open: bool, port: u16, note: 
 // ---------------------------------------------------------------------------------------------------------
 // Files that get longer
 
-/// How far a file was read, and which file it was: after a rotation, another one has its name. `time` is when it was written
-/// to last, as far as we saw.
+/// Which file it was, how far it was read, and when it was written to last, as far as we saw.
 @derive(std.Json)
-priv struct Read { path: str = "", inode: u64 = 0, at: u64 = 0, time: i64 = 0 }
+priv struct Reached { path: str = "", inode: u64 = 0, at: u64 = 0, time: i64 = 0 }
+
+/// How far a file was read: after a rotation, another one has its name. Whoever writes it can go on with the old one for a
+/// while, such as nginx until somebody tells it, so that one is looked at until then.
+@derive(std.Json)
+priv struct Read { path: str = "", now: Reached = Reached {}, before: Reached = Reached {}, until: i64 = 0 }
+
+/// How long the file of before is still looked at after a rotation.
+const STILL: i64 = 60 * SECOND
 
 priv fn note_path(dir: str, path: str) -> str { "$dir/follow/${std.enc.hex_str(std.hash.blake3(path))[..16]}.json" }
-
-/// Looks like this, four times a second, without anything new. Then a last line without an end counts too.
-const QUIET_LOOKS: u64 = 20
 
 /// Takes the lines that are added to a file. The first time it begins at the end, and after a restart where it was.
 pub fn follow_file(stop: std.sync.Atomic<bool>, dir: str, path: str, about: str) needs { Store, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
@@ -332,87 +352,116 @@ pub fn follow_file(stop: std.sync.Atomic<bool>, dir: str, path: str, about: str)
     let known = seen is .Some(_)
     let r = Read { path: path.clone() }
     if seen is .Some(x) { r = x.clone() }
-    let looks: u64 = 0
     while !stop.load(.Relaxed) {
-        let more: Option<bool> = try read_on(mut r, known, note, about, looks >= QUIET_LOOKS)
+        let more: Option<bool> = try read_on(mut r, known, note, about)
         // A file that isn't there yet is read from its beginning.
         known = true
-        if more == .Some(true) { looks = 0 } else {
-            looks += 1
-            std.tasks.sleep(std.time.millis(250)) ?? return
-        }
+        if more != .Some(true) { std.tasks.sleep(std.time.millis(250)) ?? return }
     }
 }
 
-/// Reads what is new, and says whether there may be more at once. With `quiet`, nothing came for a while.
-priv fn read_on(mut r: Read, known: bool, note: str, about: str, quiet: bool) -> bool needs { Store, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Refused } {
-    let fd = std.sys.Fs.open(r.path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let st = std.sys.Fs.stat_fd(fd)?
+/// Reads what is new, and says whether there may be more at once.
+priv fn read_on(mut r: Read, known: bool, note: str, about: str) -> bool needs { Store, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let st = stat_of(r.path)?
     if !known {
-        r.inode = st.inode
-        r.at = st.len
-        r.time = st.modified.ns
+        r.now = Reached { path: r.path.clone(), inode: st.inode, at: st.len, time: st.modified.ns }
         save_note(note, r)?
         return false
     }
-    if st.inode == r.inode {
-        // It was emptied.
-        if st.len < r.at { r.at = 0 }
-        return if st.len == r.at { false } else { take_more(fd, mut r, st, note, about, quiet)? }
+    if r.before.inode != 0 {
+        let over = std.time.wall_ns() >= r.until
+        if is_still_there(mut r.before) && take_more(mut r.before, about, over)? {
+            save_note(note, r)?
+            return true
+        }
+        if over {
+            r.before = Reached {}
+            save_note(note, r)?
+        }
     }
-    if r.inode == 0 {
-        r.inode = st.inode
-        return take_more(fd, mut r, st, note, about, quiet)?
+    if r.now.inode == 0 { r.now = Reached { path: r.path.clone(), inode: st.inode, at: 0, time: st.modified.ns } }
+    if st.inode == r.now.inode {
+        r.now.path = r.path.clone()
+        // It was emptied.
+        if st.len < r.now.at { r.now.at = 0 }
+        if st.len == r.now.at || !take_more(mut r.now, about, false)? { return false }
+        save_note(note, r)?
+        return true
     }
     // Another file has the name now. The end of the old one comes first, and then those that came and went since.
-    let others = rotated(r)
+    let others = rotated(r.path, r.now.inode)
     let from: u64 = 0
-    while from < others.len() && others[from].time <= r.time { from += 1 }
-    if others.find_index({ o => o.inode == r.inode }) is .Some(i) {
-        if others[i].len > r.at {
-            let old = std.sys.Fs.open(others[i].path, .Read)?
-            defer std.sys.Fs.close_quiet(move old)
-            return take_more(old, mut r, std.sys.Fs.stat_fd(old)?, note, about, true)?
+    while from < others.len() && others[from].time <= r.now.time { from += 1 }
+    if others.find_index({ o => o.inode == r.now.inode }) is .Some(i) {
+        r.now.path = others[i].path.clone()
+        if take_more(mut r.now, about, false)? {
+            save_note(note, r)?
+            return true
         }
+        // One that still waits from the time before has to go now.
+        while r.before.inode != 0 && is_still_there(mut r.before) && take_more(mut r.before, about, true)? {}
+        r.before = r.now.clone()
+        r.until = std.time.wall_ns() + STILL
         from = i + 1
     } else { std.sys.Stdio.eprintln("${r.path} is a new file, and the one before it is gone or packed. Its last lines may be missing.") }
-    let next: Read = Read { path: r.path.clone(), inode: st.inode, at: 0, time: 0 }
+    r.now = Reached { path: r.path.clone(), inode: st.inode, at: 0, time: st.modified.ns }
     // The oldest that is newer than what was read. It only counts if its name says that it had this one's place.
     for o in others.view_of()[from..] { if o.inode != st.inode && is_rotation(last_name(o.path), last_name(r.path)) {
-        next = Read { path: r.path.clone(), inode: o.inode, at: 0, time: o.time }
+        r.now = Reached { path: o.path.clone(), inode: o.inode, at: 0, time: o.time }
         break
     } }
-    r = next
     save_note(note, r)?
     true
 }
 
-/// Takes the next lines of an open file. `all` says that a last line without an end counts too.
-priv fn take_more(fd: std.os.Fd, mut r: Read, st: std.sys.Stat, note: str, about: str, all: bool) -> bool needs { Store, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Refused } {
+priv fn stat_of(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.stat_fd(fd)?
+}
+
+/// Whether a file is still there, and where.
+priv fn is_still_there(mut p: Reached) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try stat_of(p.path)
+    if st is .Some(x) && x.inode == p.inode { return true }
+    for o in rotated(p.path, p.inode) { if o.inode == p.inode {
+        p.path = o.path.clone()
+        return true
+    } }
+    p = Reached {}
+    false
+}
+
+/// Takes the next lines of a file, and says whether there were any. `all` says that a last line without an end counts too,
+/// because nobody will end it any more.
+priv fn take_more(mut p: Reached, about: str, all: bool) -> bool needs { Store, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Refused } {
+    let fd = std.sys.Fs.open(p.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    // Somebody was faster with another rotation. The next look finds it.
+    if st.inode != p.inode || st.len <= p.at { return false }
     let b = std.bytes.Bytes.new()
-    let _ = std.sys.Fs.read_at(fd, r.at, 4_000_000, mut b)?
+    if std.sys.Fs.read_at(fd, p.at, 4_000_000, mut b)? == 0 { return false }
     let end = part_end(b, 0)
     if end == 0 {
-        // A line without an end stays where it is, unless it is very long, or nothing more will come.
+        // A line without an end stays where it is, unless it is very long.
         if b.len() < 4_000_000 && !all { return false }
         end = b.len()
     }
     // Whoever writes this file is on the same machine, so its times are in the same zone.
     let _ = Store.add(b.view_range(0, end), Delivery { kind: KIND_LINES, now: std.time.wall_ns(), extra: if about.contains("zone=") || zone_here() == 0 { about.clone() } else { "$about&${zone_param_of(zone_here())}" } })?
-    r.at += end
-    r.time = st.modified.ns
-    save_note(note, r)?
-    r.at < st.len || all
+    p.at += end
+    p.time = st.modified.ns
+    true
 }
 
 priv struct Old { path: str, inode: u64, len: u64, time: i64 }
 
-/// The files next to one that may have had its name before, the oldest first: those with such a name, and the one that was
-/// read last, whatever its name is now.
-priv fn rotated(r: Read) -> Vec<Old> needs { std.sys.Fs } {
-    let name = last_name(r.path)
-    let dir = if r.path.len() > name.len() { r.path[..r.path.len() - name.len()].clone() } else { "." }
+/// The files next to one that may have had its name before, the oldest first: those with such a name, and the one with this
+/// number, whatever its name is now.
+priv fn rotated(of: str, inode: u64) -> Vec<Old> needs { std.sys.Fs } {
+    let name = last_name(of)
+    let dir = if of.len() > name.len() { of[..of.len() - name.len()].clone() } else { "." }
     let out: Vec<Old> = []
     let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
     for e in list ?? [] {
@@ -420,7 +469,7 @@ priv fn rotated(r: Read) -> Vec<Old> needs { std.sys.Fs } {
         let path = std.path.join(dir, e.name)
         let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
         let .Some(x) = st else { continue }
-        if x.kind is .File && (x.inode == r.inode || is_rotation(e.name, name)) { out.push(Old { path, inode: x.inode, len: x.len, time: x.modified.ns }) }
+        if x.kind is .File && (x.inode == inode || is_rotation(e.name, name)) { out.push(Old { path, inode: x.inode, len: x.len, time: x.modified.ns }) }
     }
     // Some systems only look at the clock every few milliseconds. Of two files with the same time, the one with the larger
     // number is older.
@@ -533,6 +582,12 @@ test "names of files after a rotation" {
     assert place_of("app.log.12", "app.log") == 12 && place_of("app.1.log", "app.log") == 1 && place_of("app.log-20270101", "app.log") == 0
 }
 
+/// Reads until there is nothing new.
+priv fn read_all(mut r: Read, note: str) -> u64 needs { Store, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    for _ in 0..50u64 { if !read_on(mut r, true, note, "")? { break } }
+    Store.totals().lines
+}
+
 test "a file is followed over a restart and a rotation" {
     provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("follow")?
@@ -543,19 +598,25 @@ test "a file is followed over a restart and a rotation" {
         provide { Store.Disk("$dir/data") } {
             let r = Read { path: log.clone() }
             let note = "$dir/note"
-            assert !read_on(mut r, false, note, "", false)? && Store.totals().lines == 0
+            assert !read_on(mut r, false, note, "")? && Store.totals().lines == 0
             let _ = append(log, "new line\nhalf", false)?
-            assert read_on(mut r, true, note, "service=x", false)? && Store.totals().lines == 1
-            assert !read_on(mut r, true, note, "", false)? && r.at == 18
+            assert read_on(mut r, true, note, "service=x")? && Store.totals().lines == 1
+            assert !read_on(mut r, true, note, "")? && r.now.at == 18
             // The log is rotated after one more line: a new file has the name, and the end of the old one still counts.
             let _ = append(log, " a line, and whole\n", false)?
             std.sys.Fs.rename(log, "$log.1")?
             std.sys.write_text(log, "a\nb\n")?
-            assert read_on(mut r, true, note, "", false)? && Store.totals().lines == 2
-            while read_on(mut r, true, note, "", false)? {}
-            assert Store.totals().lines == 4
+            assert read_on(mut r, true, note, "")? && Store.totals().lines == 2 && read_all(mut r, note)? == 4
             let back = std.json.decode<Read>(std.sys.Fs.read_text(note)?)?
-            assert back.at == 4 && back.path == log
+            assert back.now.at == 4 && back.now.path == log && back.before.path == "$log.1"
+            // Somebody still writes to the old one, also when that gets yet another name. Its last line counts after a minute.
+            let _ = append("$log.1", "late\n", false)?
+            assert read_all(mut r, note)? == 5
+            std.sys.Fs.rename("$log.1", "$log.7")?
+            let _ = append("$log.7", "later\nlast words", false)?
+            assert read_all(mut r, note)? == 6
+            r.until = 0
+            assert read_all(mut r, note)? == 7 && r.before.inode == 0
             // Rotated twice while nobody looked, with names of another kind, and with a last line that has no end.
             let _ = append(log, "c\nlast words", false)?
             std.sys.Fs.rename(log, "$dir/app.2.log")?
@@ -564,18 +625,26 @@ test "a file is followed over a restart and a rotation" {
             std.sys.write_text(log, "e\nno end")?
             std.sys.write_text("$dir/app-error.log", "not ours\n")?
             for f in ["$dir/app.2.log", "$dir/app.1.log", log.clone()] { std.sys.Fs.set_times(f, .Now, .At { value: std.time.Timestamp { ns: 1_900_000_000_000_000_000 } })? }
-            while read_on(mut r, true, note, "", false)? {}
-            assert Store.totals().lines == 8
-            // After a while, a line counts without its end too.
-            while read_on(mut r, true, note, "", true)? { if Store.totals().lines > 9 { break } }
-            assert Store.totals().lines == 9
+            assert read_all(mut r, note)? == 11
+            r.until = 0
+            assert read_all(mut r, note)? == 11
+            let _ = append(log, " yet\n", false)?
+            assert read_all(mut r, note)? == 12
+            // A new file that is made again before it has a line. What was read is not read again.
+            for f in ["$dir/app.2.log", "$dir/app.1.log"] { std.sys.Fs.remove(f)? }
+            std.sys.Fs.rename(log, "$log.3")?
+            std.sys.write_text(log, "")?
+            assert read_all(mut r, note)? == 12
+            std.sys.Fs.remove(log)?
+            std.sys.write_text(log, "z\n")?
+            r.before = Reached {}
+            assert read_all(mut r, note)? == 13
             // One that is there only later is read from its beginning.
-            let late = Read { path: "$dir/late.log" }
-            let early: Option<bool> = try read_on(mut late, false, "$dir/note2", "", false)
+            let other = Read { path: "$dir/late.log" }
+            let early: Option<bool> = try read_on(mut other, false, "$dir/note2", "")
             assert early is .None
             std.sys.write_text("$dir/late.log", "first\n")?
-            let _ = read_on(mut late, true, "$dir/note2", "", false)?
-            assert Store.totals().lines == 10
+            assert read_all(mut other, "$dir/note2")? == 14
         }
     }
 }

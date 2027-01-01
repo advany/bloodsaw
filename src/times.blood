@@ -86,8 +86,9 @@ priv fn zone_at(s: [u8], from: u64) -> Found {
     Found { ts: if s[at] == '-' { 0 - ns } else { ns }, end }
 }
 
-/// Names of time zones that mean only one thing, or nearly, with their hours east of UTC.
-const ZONES: [(str, i64); 19] = [("UTC", 0), ("GMT", 0), ("WET", 0), ("WEST", 1), ("BST", 1), ("CET", 1), ("CEST", 2), ("EET", 2), ("EEST", 3), ("MSK", 3), ("JST", 9), ("EST", -5), ("EDT", -4), ("CST", -6), ("CDT", -5), ("MST", -7), ("MDT", -6), ("PST", -8), ("PDT", -7)]
+/// Names of time zones that mean one thing, with their hours east of UTC. CST isn't here, because it is Chicago and China.
+/// PST and BST mean two things as well.
+const ZONES: [(str, i64); 16] = [("UTC", 0), ("GMT", 0), ("WET", 0), ("WEST", 1), ("CET", 1), ("CEST", 2), ("EET", 2), ("EEST", 3), ("MSK", 3), ("JST", 9), ("EST", -5), ("EDT", -4), ("CDT", -5), ("MST", -7), ("MDT", -6), ("PDT", -7)]
 
 /// The name of a zone after a space, as databases write it: `2026-12-31 10:11:12.345 CET`.
 @overflow(wrap)
@@ -326,7 +327,7 @@ test "times at the start of a line" {
     assert begins("Jan  2 22:14:15 mymachine") == ("2026-01-02T22:14:15.000Z", 15)
     assert begins("Fri Oct 11 22:14:15 2024 x") == ("2024-10-11T22:14:15.000Z", 24) && begins("Oct 11 22:14:15 2001:db8::1 app:") == ("2026-10-11T22:14:15.000Z", 15)
     assert begins("2026-12-31 10:11:12.345 CET [12] LOG:") == ("2026-12-31T09:11:12.345Z", 27) && begins("2026-12-31 10:11:12 UTC") == ("2026-12-31T10:11:12.000Z", 23) && begins("Mar  1 18:46:11.123 UTC: %SYS") == ("2026-03-01T18:46:11.123Z", 23)
-    assert begins("2026-12-31 10:11:12 ERROR x").1 == 19 && begins("2026-12-31 10:11:12 CETUS x").1 == 19 && begins("2026-12-31 10:11:12 EST-5 x").1 == 19 && begins("2026-12-31 10:11:12 PDT").0 == "2026-12-31T17:11:12.000Z"
+    assert begins("2026-12-31 10:11:12 ERROR x").1 == 19 && begins("2026-12-31 10:11:12 CETUS x").1 == 19 && begins("2026-12-31 10:11:12 EST-5 x").1 == 19 && begins("2026-12-31 10:11:12 CST [1]").1 == 19 && begins("2026-12-31 10:11:12 PDT").0 == "2026-12-31T17:11:12.000Z"
     assert begins("2026-12-31 10:11:12.5 INFO") == ("2026-12-31T10:11:12.500Z", 21)
     assert begins("nothing at all here").1 == 0 && begins("1234567 abcdefg").1 == 0
     // Early in January, December was last year. And at the end of December, it can be next year somewhere.
