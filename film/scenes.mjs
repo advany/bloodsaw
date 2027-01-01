@@ -24,7 +24,8 @@ const pile = c => {
 };
 const ONE = [X0 + WIDE + 160, R * Math.sqrt(N.ours_usd / 100)], RX = X0 + WIDE + 98;
 // The cut runs upwards through the number, and over the head of Bloodsaw.
-const SLOPE = -.335, MID = [626, 704], cutY = x => MID[1] + (x - MID[0]) * SLOPE, ANGLE = Math.atan(SLOPE);
+const SLOPE = -.335, MID = [626, 704], ANGLE = Math.atan(SLOPE);
+export const cutY = x => MID[1] + (x - MID[0]) * SLOPE;
 export const BLADE_R = 250; const bladeX = t => lerp(-BLADE_R - 30, W + BLADE_R + 60, at(t, T.cut, T.cut + .66));
 /** When the blade is at a place. */
 export const passes = x => T.cut + .66 * (x + BLADE_R + 30) / (W + 2 * BLADE_R + 90);

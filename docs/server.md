@@ -2,11 +2,10 @@
 
 Bloodsaw is one program that keeps everything in one folder. It needs no database.
 
-## 1. Build it
-
-There is no download yet. [Build it](build.md) on the server, or on another computer with the same system, and copy the one file:
+## 1. Get it
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/advany/bloodsaw/main/install.sh | sh
 sudo mv bloodsaw /usr/local/bin/
 ```
 

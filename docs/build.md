@@ -42,6 +42,7 @@ node click.mjs ../bloodsaw
 node shoot.mjs http://localhost:7700 key_…
 node timing.mjs > timing.json && python3 sound.py
 node render.mjs ../docs/film.mp4 5 9
+node play.mjs ../docs/play.jpg
 ```
 
 All numbers that it says are in `numbers.json`, and come from [how we measured](../bench/README.md) and from the demo.

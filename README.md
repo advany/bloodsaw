@@ -1,12 +1,14 @@
 # <img align="absmiddle" width="40" alt="" src="web/icon.svg"> Bloodsaw
 
-> It saws through logs. A home for the logs of your servers that is one 4 MB program, written in [Blood](https://blood-lang.org).
+> It saws through logs. A home for the logs of your servers that is one program and a 2.5 MB download. Written in [Blood](https://blood-lang.org), and 100% open source.
 
 - Keep the Datadog Agent, Filebeat, Fluent Bit or whatever sends your logs now. Only change where it sends them.
 - Find a word in a billion lines before you let go of the key.
 - Search as you do in Datadog.
 - See the ten kinds of lines behind a million of them.
 - Get called when something goes wrong.
+
+[![Watch the film: $5,400 a month at Datadog, $107 with Bloodsaw](docs/play.jpg)](https://advany.github.io/bloodsaw/)
 
 > Ask your agent what went wrong last night. [Connect it](docs/ai-agents.md), and it finds:
 
@@ -21,13 +23,18 @@
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/patterns-dark.png"><img src="docs/patterns.png" alt="Lines that look alike, together, with how often each kind came"></picture>
 
-## Try it
+## Install
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/advany/bloodsaw/main/install.sh | sh
 ./bloodsaw demo
 ```
 
-Midnight Grocer, a made-up shop, has a bad night. It makes up a million lines in a second, and the page shows what went wrong. There is no download yet: [build it](docs/build.md) first.
+Midnight Grocer, a made-up shop, has a bad night. The demo makes up almost a million lines in a second, and its page shows what went wrong. To keep your own logs, run `./bloodsaw`, and [send them](docs/senders.md).
+
+It runs on Macs with Apple silicon and macOS 15, and on Linux with glibc 2.34, such as Ubuntu 22.04 and Debian 12, or newer. For real servers, follow the [server guide](docs/server.md).
+
+> **Bloodsaw is new.** Version 0.1.0 came out on 1 January 2027, and Blood itself is still in early development. Nobody from outside has checked its security yet. Let your senders [send to both](docs/senders.md#datadog-agent) for a while, and keep secrets out of your logs.
 
 ## What it takes
 
@@ -88,7 +95,7 @@ We tested each of these with the program itself, and not with requests that we m
 
 ## Others
 
-Two other programs in Blood keep logs too, and do things that Bloodsaw doesn't. [Devour](https://github.com/fahmiirsyadk/devour) also has traces, metrics, uptime checks and a screen for the terminal, hides secrets, and needs 16 MB of memory. It takes nearly all the formats in the list above, Datadog's too. It is made for smaller piles: lines are in SQLite, and a search for a rare word reads all lines of that time. It has no page yet. [Crimson](https://github.com/knevan/crimson) is built like it, with service levels and maps of services. Bloodsaw only does logs, and is for the big piles.
+Other programs in Blood keep logs too, and do things that Bloodsaw doesn't. [Devour](https://github.com/fahmiirsyadk/devour) also has traces, metrics, uptime checks and a screen for the terminal, hides secrets, and needs 16 MB of memory. It takes nearly all the formats in the list above, Datadog's too, and can go on working with the results of a question. It has no index for words, so a search for a rare one goes through all lines of that time, and it has no page yet. [Crimson](https://github.com/knevan/crimson) does much of the same, and Grafana can read from it. Bloodsaw only does logs, and is for the big piles.
 
 ## Docs
 
