@@ -240,6 +240,7 @@ pub fn push_stream(mut head: Vec<u8>, mut out: Vec<u8>, w: Words, uuids: bool, m
         return
     }
     head.push(TEXT)
+    push_summary(mut head, w)
     push_words(mut out, w)
     for i in 0..n { t.noted.add(w.at(i)) }
 }
@@ -294,6 +295,7 @@ priv fn push_pooled(mut head: Vec<u8>, mut out: Vec<u8>, w: Words, style: u8, di
     head.push(POOLED)
     head.push(p.to_u8())
     push_packing(mut head, push_planes(mut out, codes))
+    if style == STYLE_TEXT { push_summary(mut head, w) }
 }
 
 /// If there are few different words: those, and one byte for each line. The words are in the head if they are short.
@@ -323,8 +325,31 @@ priv fn push_few(mut head: Vec<u8>, mut out: Vec<u8>, w: Words, mut t: StreamToo
         if short { push_word(mut head, t.few.at(i)) } else { push_word(mut out, t.few.at(i)) }
         t.noted.add(t.few.at(i))
     }
+    if !short { push_summary(mut head, t.few) }
     out.push_bytes(t.codes)
     true
+}
+
+/// What all words of a stream have in common: how they begin, and how long the shortest and the longest is. Mostly that is
+/// enough to see that another word isn't among them. With letters outside ASCII there is no summary, because in small
+/// letters they can have another length.
+priv fn push_summary(mut head: Vec<u8>, w: Words) {
+    let common = std.num.min(w.at(0).len(), 16)
+    let shortest = std.u64.MAX
+    let longest: u64 = 0
+    for i in 0..w.len() {
+        let word = w.at(i)
+        let k: u64 = 0
+        while k < common && k < word.len() && word[k] == w.at(0)[k] { k += 1 }
+        common = k
+        shortest = std.num.min(shortest, word.len())
+        longest = std.num.max(longest, word.len())
+    }
+    if is_high(w.bytes) { longest = 0 }
+    push_len(mut head, longest)
+    if longest == 0 { return }
+    push_len(mut head, shortest)
+    push_word(mut head, w.at(0)[..common])
 }
 
 /// So many bytes of words can be in a head.
@@ -833,9 +858,58 @@ pub fn glance(head: [u8], text: [u8], whole: bool, loose: bool, pools: Vec<Pool>
     }
 }
 
-/// Whether the first number of a `SHAPE` says at once that a word isn't there. Mostly it does, and this needs no memory.
+/// Whether the summary at this place says that no word is this one, or begins like this.
+priv fn isnt_like(head: [u8], from: u64, text: [u8], whole: bool, loose: bool) -> bool {
+    let at = from
+    let longest = read_len(head, mut at)
+    if longest == 0 || loose && is_high(text) { return false }
+    let shortest = read_len(head, mut at)
+    if text.len() > longest || whole && text.len() < shortest { return true }
+    let len = std.num.min(read_len(head, mut at), text.len())
+    !equal(head[at..at + len], text[..len], loose)
+}
+
+/// Whether a word can be one of these numbers with a point, by what it has before the point.
+@overflow(wrap)
+priv fn can_be_fraction(head: [u8], text: [u8], whole: bool) -> bool {
+    let at: u64 = 2
+    let skip = read_len(head, mut at)
+    at += skip
+    let packing = read_packing(head, mut at)
+    let low = packing.low / POWERS[head[1].to_u64()]
+    let high = packing.high / POWERS[head[1].to_u64()]
+    let to: u64 = 0
+    let x: u64 = 0
+    while to < text.len() && is_digit(text[to]) {
+        if to == 18 { return false }
+        x = x * 10 + (text[to] - '0').to_u64()
+        to += 1
+    }
+    if to == 0 { return false }
+    if whole || to < text.len() { return x >= low && x <= high }
+    for k in 0..=18 - to { if x * POWERS[k] <= high && x * POWERS[k] + (POWERS[k] - 1) >= low { return true } }
+    false
+}
+
+/// Whether the head says at once that a word isn't there: by the first number of a `SHAPE`, or because the word is no id.
+/// Mostly it does, and this needs no memory.
 @overflow(wrap)
 pub fn is_elsewhere(head: [u8], text: [u8], whole: bool, loose: bool, pools: Vec<Pool>) -> bool {
+    if head[0] == HEX || head[0] == POOLED && pools[head[1].to_u64()].style != STYLE_TEXT {
+        let uuid = head[0] == POOLED && pools[head[1].to_u64()].style == STYLE_UUID
+        let n = if uuid { 36 } else if head[0] == HEX { head[2].to_u64() } else { pools[head[1].to_u64()].digits }
+        if text.len() > n || whole && text.len() != n { return true }
+        for c in text { if !(is_digit(c) || (c | 32) >= 'a' && (c | 32) <= 'f' || uuid && c == '-') { return true } }
+        return false
+    }
+    if head[0] == TEXT { return isnt_like(head, 1, text, whole, loose) }
+    if head[0] == FEW && head[2] == 0 { return isnt_like(head, 3, text, whole, loose) }
+    if head[0] == POOLED {
+        let at: u64 = 2
+        let _ = read_packing(head, mut at)
+        return isnt_like(head, at, text, whole, loose)
+    }
+    if head[0] == FRACTION { return !can_be_fraction(head, text, whole) }
     if head[0] != SHAPE { return false }
     let at: u64 = 2
     let len = read_len(head, mut at)
@@ -1077,9 +1151,12 @@ priv fn stream_test(words: [str]) -> (u8, u64) {
         if !find_in(head, out, n, words[i], true, false, glance(head, words[i], true, false, t.pools, mut memo), t.pools, mut hits) { return (98, i) }
         for k in 0..n { if hits.get(k) != (words[k] == words[i]) { return (97, k) } }
         if i % 9 == 0 { for end in 1..=words[i].len() {
-            let start = std.text.lower(words[i])[..end].clone()
+            let low = std.text.lower(words[i])
+            if end > low.len() || !low.is_char_boundary(end) { continue }
+            let start = low[..end].clone()
             let same = Bits.new(n)
             if is_elsewhere(head, start, false, true, t.pools) || end == words[i].len() && is_elsewhere(head, start, true, true, t.pools) { return (91, i) }
+            if start_wanted(head, start, t.pools) is .Some(h) && !t.noted.hashes.contains(h) { return (90, i) }
             let any = find_in(head, out, n, start, false, true, glance(head, start, false, true, t.pools, mut memo), t.pools, mut same)
             let plain = Bits.new(n)
             let _ = test_in(head, out, n, t.pools, mut plain, { x => std.text.lower(std.text.from_utf8_lossy(x)).starts_with(start) })
@@ -1088,7 +1165,7 @@ priv fn stream_test(words: [str]) -> (u8, u64) {
     }
     for other in ["5nothing", "0", "00", "9999999999999999999", "99999999999999999999999", "10.0.0", "10.0.0.0.0", "1", "x", "10.0.1.", "a1", "part0"] { for whole in [true, false] {
         let some = Bits.new(n)
-        if is_elsewhere(head, other, whole, true, t.pools) && !(glance(head, other, whole, true, t.pools, mut memo) is .No) { return (92, 0) }
+        if is_elsewhere(head, other, whole, true, t.pools) && words.any({ w => if whole { std.text.lower(w) == other } else { std.text.lower(w).starts_with(other) } }) { return (92, 0) }
         let any = find_in(head, out, n, other, whole, true, glance(head, other, whole, true, t.pools, mut memo), t.pools, mut some)
         for k in 0..n { if some.get(k) != (if whole { std.text.lower(words[k]) == other } else { std.text.lower(words[k]).starts_with(other) }) { return (94, k) } }
         if any != (some.count() > 0) { return (93, 0) }
@@ -1100,6 +1177,8 @@ test "every kind of word comes back, and can be found" {
     assert stream_test(["a1", "a1", "a1"]).0 == SAME
     let few: Vec<str> = [if i % 3 == 0 { "x1y" } else { "10.0.0.${i % 5}" } for i in 0..100u64]
     assert stream_test(few).0 == FEW
+    let hosts: Vec<str> = ["10.251.${40 + i % 20}.${i % 7}${if i % 2 == 0 { "x" } else { "yz" }}" for i in 0..3_000u64]
+    assert stream_test(hosts).0 == FEW && stream_test(["Zoë${i % 60}-${i % 9}ü" for i in 0..3_000u64]).0 == FEW
     assert stream_test(["${i * 7}" for i in 0..100u64]) .0 == SHAPE
     assert stream_test(["10.0.${i}.${i * 2}" for i in 0..100u64]).0 == SHAPE
     assert stream_test(["part0${1000 + i}" for i in 0..100u64]).0 == SHAPE
