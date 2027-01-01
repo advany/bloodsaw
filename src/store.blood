@@ -174,10 +174,15 @@ priv fn log_record(body: [u8], d: Delivery) -> Vec<u8> {
     out
 }
 
-/// Puts the name of a new file on the disk for good, and that of its folder, which can be new too.
-priv fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let dir = std.path.parent(path) ?? "."
-    for d in [dir.clone(), std.path.parent(dir) ?? "."] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))? }
+/// Puts the names in a folder on the disk for good.
+priv fn sync_names(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+
+/// Makes the folder of a day, if it isn't there yet.
+priv fn make_day(dir: str, day: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/days/${day_name(day)}"
+    if std.sys.Fs.exists(path)? { return }
+    std.sys.Fs.make_dir_all(path)?
+    sync_names("$dir/days")?
 }
 
 /// Adds bytes to the end of a file, and returns where they begin. If that fails, the file is as it was: a piece of a write
@@ -195,7 +200,8 @@ priv fn append(path: str, bytes: [u8], sync: bool) -> u64 needs { std.sys.Fs } f
             std.sys.Fs.truncate(fd, was) ?? ()
             fail e
         } }
-        if was == 0 { sync_folder(path)? }
+        // The folder has to know about a new file as well.
+        if was == 0 { sync_names(std.path.parent(path) ?? ".")? }
     }
     was
 }
@@ -309,7 +315,7 @@ priv fn Shard.close(mut s: Shard, t: Tables, i: u64, day: i64) needs { std.sys.F
 priv fn Shard.write_block(mut s: Shard, dir: str, i: u64, day: i64) -> BlockRef needs { std.sys.Fs } fails { std.sys.IoError } {
     let (bytes, info) = encode_block(s.table, i, s.gen, mut s.tools)
     let path = file_path(dir, day, i)
-    std.sys.Fs.make_dir_all("$dir/days/${day_name(day)}")?
+    make_day(dir, day)?
     info.at = append(path, bytes, true)?
     // From here on the block counts. If the log stays behind, the next start removes it.
     std.sys.Fs.remove(log_path(dir, i, s.gen)) ?? ()
@@ -464,6 +470,7 @@ priv fn look_at_tables(dir: str) -> Shared<Tables> needs { std.sys.Fs } fails { 
 priv fn open_tables(dir: str) -> Shared<Tables> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$dir/days")?
     std.sys.Fs.make_dir_all("$dir/logs")?
+    sync_names(dir)?
     let blocks: Vec<BlockRef> = []
     let lost = read_days(dir, true, mut blocks)?
     let gens: Vec<u64> = Vec.filled(SHARDS, 1)
@@ -518,26 +525,31 @@ priv fn close_tables(move t: Shared<Tables>) {
 // ---------------------------------------------------------------------------------------------------------
 // What the server does now and then
 
-priv fn Shard.sync(mut s: Shard, dir: str, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !s.dirty { return }
+/// Returns whether the log is a new file, of which the folder doesn't know for good yet.
+priv fn Shard.sync(mut s: Shard, dir: str, i: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !s.dirty { return false }
     let fd = std.sys.Fs.open(log_path(dir, i, s.gen), .ReadWrite)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.sync(fd, .Ordered)?
-    if !s.named { sync_folder(log_path(dir, i, s.gen))? }
+    let fresh = !s.named
     s.named = true
     s.dirty = false
+    fresh
 }
 
 priv fn Tables.sync(t: Tables) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = false
     for i in 0..SHARDS {
         let done = t.with(i, { mut s => try s.sync(t.dir, i) })
-        done?
+        if done? { fresh = true }
     }
+    // This can take a while, so nobody waits for it.
+    if fresh { sync_names("${t.dir}/logs")? }
     for path in t.loose.with({ mut l => std.mem.take(mut l) }) {
         let fd = std.sys.Fs.open(path, .ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.sync(fd, .Ordered)?
-        sync_folder(path)?
+        sync_names(std.path.parent(path) ?? ".")?
     }
 }
 
@@ -583,7 +595,7 @@ priv fn Tables.look(t: Tables, from: i64, to: i64, gens: Vec<u64>) -> Vec<BlockR
 
 /// Adds a block that was made elsewhere.
 priv fn Tables.put_block(t: Tables, bytes: Vec<u8>, info: BlockInfo, day: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all("${t.dir}/days/${day_name(day)}")?
+    make_day(t.dir, day)?
     let b = BlockRef { day, info }
     let path = file_path(t.dir, day, info.shard)
     b.info.at = append(path, bytes, false)?
