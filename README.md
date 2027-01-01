@@ -35,20 +35,20 @@ The same 11 million lines of a Hadoop file system, in four homes for logs on the
 
 | | Bloodsaw | VictoriaLogs | Elasticsearch | Loki |
 | --- | ---: | ---: | ---: | ---: |
-| Lines a second, until you can find them | **3.4 million** | 2.3 million | 220,000 | 620,000 |
-| On disk, of 1.57 GB | **72 MB** | 181 MB | 397 MB | 271 MB |
-| Memory when nothing happens | **8 MB** | 17 MB | 4.8 GB | 1.1 GB |
-| Ten questions, all together | **0.10 s** | 0.66 s | 0.43 s | 29 s |
+| Lines a second, until you can find them | **3.2 million** | 2.4 million | 220,000 | 620,000 |
+| On disk, of 1.57 GB | **75 MB** | 181 MB | 397 MB | 271 MB |
+| Memory when nothing happens | **9 MB** | 16 MB | 4.8 GB | 1.1 GB |
+| Ten questions, all together | **0.05 s** | 0.63 s | 0.44 s | 29 s |
 
 In a billion lines, it counts a common word in 62 ms and finds an id in 44 ms. They take 5.6 GB, and were 142 GB.
 
-**Where others win:** Elasticsearch finds a word with a star, such as `blk_16*`, 25 times faster, because it keeps a list of all words. VictoriaLogs is up to twice as fast at counting people and groups in JSON events, and can work with the results. Elasticsearch, Loki and VictoriaLogs also grow over many machines, and Bloodsaw doesn't. [How we measured](bench/README.md)
+**Where others win:** Elasticsearch finds a word with a star, such as `16089*`, six times faster, because it keeps a list of all words. In JSON events, VictoriaLogs counts people and groups up to twice as fast, and both can go on working with the results. Elasticsearch, Loki and VictoriaLogs also grow over many machines, and Bloodsaw doesn't. [How we measured](bench/README.md)
 
 ## What it costs
 
 100 GB of logs a day, in lines of 1 KB, are 3 billion lines a month. At [Datadog's list price](https://www.datadoghq.com/pricing/list/) that is **$5,400 a month**: $0.10 for each GB, and $1.70 for each million lines that you can search for 15 days.
 
-Here, 15 days of that take 70 GB of disk if your logs are like those of a file system, and 350 GB if they are JSON full of ids and texts that people wrote. That fits on one server with 8 cores, 64 GB of memory and two disks of 512 GB, for **€101 a month** [at Hetzner](https://www.hetzner.com/dedicated-rootserver/ax42/). Taking 100 GB a day needs less than a hundredth of it.
+Here, 15 days of that take 70 GB of disk if your logs are like those of a file system, and 360 GB if they are JSON full of ids and texts that people wrote. That fits on one server with 8 cores, 64 GB of memory and two disks of 512 GB, for **€101 a month** [at Hetzner](https://www.hetzner.com/dedicated-rootserver/ax42/). Taking 100 GB a day needs less than a hundredth of it.
 
 The difference is that you run it yourself, and that there is no second machine that takes over.
 
