@@ -27,7 +27,7 @@
 ./bloodsaw demo
 ```
 
-Midnight Grocer, a made-up shop, has a bad night. It takes three seconds to make up a million lines, and the page shows what went wrong. There is no download yet: [build it](docs/build.md) first.
+Midnight Grocer, a made-up shop, has a bad night. It makes up a million lines in a second, and the page shows what went wrong. There is no download yet: [build it](docs/build.md) first.
 
 ## What it takes
 
