@@ -1233,11 +1233,12 @@ priv fn like_each_other(a: [u8], b: [u8]) -> Option<Vec<u8>> {
     .Some(out)
 }
 
-/// One line by its id.
+/// One line by its id. Many lines can have the same time, so this asks for the first one that comes after the next id.
 pub fn find_line(id: LineId) -> Option<Line> needs { Store, std.sys.Fs, std.tasks.Tasks } fails { NoAnswer } {
-    let q = Question { from: id.ts, to: id.ts + 1, lines: 10_000, total: false }
-    for l in answer(q)?.lines { if l.id == id { return .Some(l.clone()) } }
-    .None
+    let next = id
+    next.k += 1
+    let a = answer(Question { from: id.ts, to: id.ts + 1, lines: 1, after: .Some(next), total: false })?
+    if a.lines.len() > 0 && a.lines[0].id == id { .Some(a.lines[0].clone()) } else { .None }
 }
 
 priv fn show_groups(list: Vec<Group>) -> str { std.text.join(["${g.keys[0].1} ${g.count} ${std.text.join(["${v ?? -1.0}" for v in g.values], " ")}" for g in list], "\n") }

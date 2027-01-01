@@ -87,7 +87,7 @@ All of Spark and all of Thunderbird from Loghub, straight from their archives in
 
 - **Answers:** [`right.py`](right.py) asks 1,131 questions about lines from Hadoop, a supercomputer, Bluesky and lines that it makes up, and works them out in plain Python from the raw files as well. It does so after an import, after sending, and after a `kill -9`. It also reads back every field of every line. All of it agrees.
 - **Crashes:** [`crash.py`](crash.py) kills Bloodsaw while eight senders pour lines in. After 25 kills in 30 seconds, all 10.4 million lines that were confirmed were there. No request was there for a part.
-- **A full disk:** [`full.py`](full.py) fills a disk to the last byte. Senders hear within a third of a second that they should try later, everything that was confirmed is there, and with more room it goes on.
+- **A full disk:** [`full.py`](full.py) lets another program take the last byte of a disk while four senders pour lines in, on macOS and on Linux. It then kills Bloodsaw, starts it on the full disk, and makes room again. Every line that was confirmed is there each time. Senders hear that they should try later, and with room again it goes on by itself.
 - **Odd requests:** [`odd.py`](odd.py) sends tens of thousands of requests that no program would send, to every address.
 - **Real senders:** [`senders.py`](senders.py) starts the Datadog Agent, the OpenTelemetry Collector, Filebeat, Logstash, Fluent Bit, Vector, Promtail, Grafana Alloy, Docker's log drivers and `logger`, each as it comes from its maker, and looks for each of 200 lines with its fields. All of them arrive once. Only syslog over UDP can lose one on the way.
 

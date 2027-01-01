@@ -62,6 +62,8 @@ pub struct Table {
     pub size: u64 = 0
     /// How long the lines were when they came in.
     pub raw: u64 = 0
+    /// A column got more different values than there are numbers for them. Then what was added has to be taken back.
+    pub too_many: bool = false
     priv by_key: Map<str, u32> = Map.new()
     priv entry: Vec<u8> = []
 }
@@ -122,7 +124,12 @@ pub fn Table.put(mut t: Table, col: u64, tag: u8, text: [u8]) {
     let start = t.cols[col].vars.len().to_u32()
     if t.cols[col].split { let _ = split_in(text, tag == TAG_JSON, mut t.entry, mut t.cols[col].vars) } else { t.entry.push_bytes(text) }
     let last = t.cols[col].last
-    let code = if last != 0 && std.bytes.eq(t.cols[col].dict.entry(last.to_u64()), t.entry) { last } else { t.cols[col].dict.intern(t.entry).to_u16() }
+    let code = if last != 0 && std.bytes.eq(t.cols[col].dict.entry(last.to_u64()), t.entry) { last } else {
+        let new = t.cols[col].dict.intern(t.entry)
+        // A line can name a field more than once, so there can be more values than lines.
+        if new.to_u64() > MAX_ROWS { t.too_many = true }
+        new.to_u16()
+    }
     t.cols[col].last = code
     t.cols[col].set(row, code, start)
     let after = t.cols[col].dict.bytes.len() + t.cols[col].vars.len()
@@ -231,15 +238,21 @@ pub fn Table.undo(mut t: Table, m: Mark) {
     }
     for i in 0..t.cols.len() {
         let (values, was_split, vars) = m.cols[i]
+        let (most, end) = (values.to_u64(), vars)
+        // A column that was split since then only keeps the patterns and the words of the lines that stay.
+        if t.cols[i].split != was_split {
+            most = 0
+            for k in 0..std.num.min(m.rows, t.cols[i].codes.len()) { most = std.num.max(most, t.cols[i].codes[k].to_u64()) }
+            end = if m.rows < t.cols[i].vars_at.len() { t.cols[i].vars_at[m.rows].to_u64() } else { t.cols[i].vars.len() }
+        }
         t.cols[i].codes.truncate(m.rows)
         t.cols[i].vars_at.truncate(m.rows)
         t.cols[i].last = 0
         if t.cols[i].next.to_u64() >= m.cols.len() { t.cols[i].next = 0 }
-        // A column that was split since then keeps its patterns. They do no harm.
-        if t.cols[i].split != was_split { continue }
-        t.cols[i].dict.cut(values.to_u64())
-        t.cols[i].vars.truncate(vars)
+        t.cols[i].dict.cut(most)
+        t.cols[i].vars.truncate(end)
     }
+    t.too_many = false
     t.size = m.size
     t.raw = m.raw
 }
@@ -290,4 +303,21 @@ test "going back leaves nothing of a request" {
     assert read_back(t, "message", 1_000) == "c 1" && read_back(t, "@id", 999) == "user-999" && read_back(t, "@id", 1_000) == "user-1000"
     t.unset(COL_MESSAGE)
     assert !t.has(COL_MESSAGE) && read_back(t, "message", 1_000) == "none"
+}
+
+test "a column that was split on the way goes back to the lines that stay" {
+    let t = Table.new()
+    for i in 0..1_500u64 { put_line(mut t, i, "a $i") }
+    let id = t.find("@id") ?? 0
+    assert !t.cols[id].split
+    let before = t.mark()
+    for i in 1_500..4_000u64 { put_line(mut t, i, "b $i") }
+    assert t.cols[id].split
+    let odd = t.column(id, "@odd")
+    for i in 0..70_000u64 { t.put(odd, TAG_STR, "a${"b".repeat(i / 300)}c${"d".repeat(i % 300)}") }
+    assert t.too_many
+    t.undo(before)
+    assert !t.too_many && t.cols[id].split && t.cols[id].dict.len() == 1 && t.find("@odd") is .None
+    put_line(mut t, 1_500, "c 1")
+    for i in [0u64, 1, 1499, 1500] { assert read_back(t, "@id", i) == "user-$i" }
 }

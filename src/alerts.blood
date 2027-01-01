@@ -150,7 +150,7 @@ pub fn read_alert(c: std.json.Cursor, was: Alert) -> Alert fails { std.json.Bad,
 test "an alert goes off once, and is over once" {
     let now: i64 = 1_798_711_872_000_000_000
     let hook = "https://hooks.example.com/x"
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, Volume, Room.OfDisk, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/d")?
         provide { Store.Disk("/d"), Desk.Disk("/d"), http.Client.Stub(.empty()) } {
             http.ClientStubCtrl.on_post("/x", 200, "ok")

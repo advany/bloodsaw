@@ -87,7 +87,7 @@ pub fn Pool.width(p: Pool) -> u64 { if p.style == STYLE_NUMBER { 8 } else if p.s
 priv fn pool_for(mut pools: Vec<Pool>, style: u8, digits: u64) -> u64 {
     for i in 0..pools.len() { if pools[i].style == style && pools[i].digits == digits { return i } }
     // There can be at most 255. More lengths of hexadecimal ids than that are just text.
-    if pools.len() >= 200 && style != STYLE_TEXT { return pool_for(mut pools, STYLE_TEXT, 0) }
+    if pools.len() >= 200 && style != STYLE_TEXT && style != STYLE_NUMBER { return pool_for(mut pools, STYLE_TEXT, 0) }
     pools.push(Pool { style, digits })
     pools.len() - 1
 }
@@ -277,25 +277,27 @@ priv fn push_hex_bytes(mut out: Vec<u8>, word: [u8]) {
 @overflow(wrap)
 priv fn push_pooled(mut head: Vec<u8>, mut out: Vec<u8>, w: Words, style: u8, digits: u64, mut t: StreamTools) {
     let p = pool_for(mut t.pools, style, digits)
+    // With very many pools already, it can be the one for text.
+    let text = t.pools[p].style == STYLE_TEXT
     let codes: Vec<u64> = Vec.with_capacity(w.len())
     for i in 0..w.len() {
         let word = w.at(i)
         let before = t.pools[p].words.len()
-        let code = if t.pools[p].style == STYLE_TEXT { t.pools[p].words.intern(word) } else {
+        let code = if text { t.pools[p].words.intern(word) } else {
             t.raw.clear()
             push_hex_bytes(mut t.raw, word)
             t.pools[p].words.intern(t.raw)
         }
         if t.pools[p].words.len() > before {
             if style == STYLE_UUID { t.noted.add_uuid(word) } else { t.noted.add(word) }
-            if style != STYLE_TEXT && hex_start(word) is .Some(h) { t.noted.hashes.push(h) }
+            if !text && hex_start(word) is .Some(h) { t.noted.hashes.push(h) }
         }
         codes.push(code.to_u64())
     }
     head.push(POOLED)
     head.push(p.to_u8())
     push_packing(mut head, push_planes(mut out, codes))
-    if style == STYLE_TEXT { push_summary(mut head, w) }
+    if text { push_summary(mut head, w) }
 }
 
 /// If there are few different words: those, and one byte for each line. The words are in the head if they are short.
@@ -1250,4 +1252,42 @@ test "the same id in two holes is kept once" {
     assert t.pools.len() == 1 && t.pools[0].words.len() == 50 && t.pools[0].width() == 16
     // Each of them, and how each of them begins.
     assert t.noted.hashes.len() == 100 && b.len() < 80
+}
+
+test "ids of very many lengths" {
+    let t = StreamTools {}
+    // Each length gets a pool of its own, up to 200 of them. What comes then is text.
+    for n in 20..260u64 {
+        let w = Words {}
+        for i in 0..40u64 { w.push(std.enc.hex_str(std.hash.blake3("$n $i")).repeat(4 + n / 64)[..n]) }
+        let head: Vec<u8> = []
+        let out: Vec<u8> = []
+        push_stream(mut head, mut out, w, false, mut t)
+        for i in 0..t.pools.len() { t.pools[i].measure() }
+        let s = read_stream(head, out, 40)
+        let back = std.bytes.Bytes.new()
+        let memo: Vec<Asked> = []
+        for i in [0u64, 17, 39] {
+            back.clear()
+            s.push_word(i, t.pools, mut back)
+            assert std.bytes.eq(back, w.at(i))
+            for size in [3u64, n] {
+                let hits = Bits.new(40)
+                let wanted = w.at(i)[..size]
+                assert !is_elsewhere(head, wanted, size == n, true, t.pools) && find_in(head, out, 40, wanted, size == n, true, glance(head, wanted, size == n, true, t.pools, mut memo), t.pools, mut hits) && hits.get(i)
+            }
+        }
+    }
+    assert t.pools.len() <= 202
+    let w = Words {}
+    for i in 0..400u64 { w.push("${std.hash.mix64(i) % 9_000_000_000_000_000_000}") }
+    let head: Vec<u8> = []
+    let out: Vec<u8> = []
+    push_stream(mut head, mut out, w, false, mut t)
+    let s = read_stream(head, out, 400)
+    for i in 0..400u64 {
+        let back = std.bytes.Bytes.new()
+        s.push_word(i, t.pools, mut back)
+        assert std.bytes.eq(back, w.at(i))
+    }
 }

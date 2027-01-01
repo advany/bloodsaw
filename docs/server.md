@@ -60,7 +60,9 @@ Bloodsaw makes both the first time, prints them when it starts, and has them on 
 
 - **`--keep 30`** forgets lines 30 days after they came. That is also what happens if you leave it out. `--keep 0` keeps them all.
 - **`--max-size 500`** forgets the oldest days when Bloodsaw needs more than 500 GB.
-- **`--free-space 5`** always leaves 5 GB to the rest of the machine. When there is less, the oldest day goes first. If only today is left, Bloodsaw takes no more lines and says so to who sends them, with a request to try again after 30 seconds. Every sender in [the list](senders.md) then keeps its lines and tries again, except those that use UDP. The page says it too, in red.
+- **`--free-space 5`** always leaves 5 GB to the rest of the machine. When there is less, the oldest day goes first. If only today is left, Bloodsaw takes no more lines and says so to who sends them, with a request to try again after 30 seconds. Every sender in [the list](senders.md) then keeps its lines and tries again, except those that use UDP. The page says it too, in red. With `--free-space 0`, it goes on until the last 32 MB.
+
+If another program fills the disk to the last byte, nothing that Bloodsaw confirmed gets lost. It starts on a full disk as well, answers questions, and goes on by itself when there is room again.
 
 A day is the day on which lines came in, not the day they were written. So old lines that you import today stay for another 30 days.
 

@@ -531,7 +531,7 @@ test "messages of syslog, with and without their length" {
 
 test "more messages than fit in one request" {
     assert show_zone(3600) == "+01:00" && show_zone(-12_600) == "-03:30" && show_zone(0) == "+00:00" && parse_zone(show_zone(-12_600)) == .Some(-12_600 * SECOND)
-    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemStdio, Volume, Room.OfDisk, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("syslog")?
         defer std.test.TempDir.close_quiet(move tmp)
         provide { Store.Disk(tmp.path().clone()) } {
@@ -589,8 +589,14 @@ priv fn read_all(mut r: Read, note: str) -> u64 needs { Store, std.sys.Fs, std.s
     Store.totals().lines
 }
 
+/// Adds text to a file, as a program that writes a log does.
+priv fn add_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    write_from(path, if st is .Some(x) { x.len } else { 0 }, text, false)?
+}
+
 test "a file is followed over a restart and a rotation" {
-    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemStdio, Volume, Room.OfDisk, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("follow")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = tmp.path().clone()
@@ -600,26 +606,26 @@ test "a file is followed over a restart and a rotation" {
             let r = Read { path: log.clone() }
             let note = "$dir/note"
             assert !read_on(mut r, false, note, "")? && Store.totals().lines == 0
-            let _ = append(log, "new line\nhalf", false)?
+            add_text(log, "new line\nhalf")?
             assert read_on(mut r, true, note, "service=x")? && Store.totals().lines == 1
             assert !read_on(mut r, true, note, "")? && r.now.at == 18
             // The log is rotated after one more line: a new file has the name, and the end of the old one still counts.
-            let _ = append(log, " a line, and whole\n", false)?
+            add_text(log, " a line, and whole\n")?
             std.sys.Fs.rename(log, "$log.1")?
             std.sys.write_text(log, "a\nb\n")?
             assert read_on(mut r, true, note, "")? && Store.totals().lines == 2 && read_all(mut r, note)? == 4
             let back = std.json.decode<Read>(std.sys.Fs.read_text(note)?)?
             assert back.now.at == 4 && back.now.path == log && back.before.path == "$log.1"
             // Somebody still writes to the old one, also when that gets yet another name. Its last line counts after a minute.
-            let _ = append("$log.1", "late\n", false)?
+            add_text("$log.1", "late\n")?
             assert read_all(mut r, note)? == 5
             std.sys.Fs.rename("$log.1", "$log.7")?
-            let _ = append("$log.7", "later\nlast words", false)?
+            add_text("$log.7", "later\nlast words")?
             assert read_all(mut r, note)? == 6
             r.until = 0
             assert read_all(mut r, note)? == 7 && r.before.inode == 0
             // Rotated twice while nobody looked, with names of another kind, and with a last line that has no end.
-            let _ = append(log, "c\nlast words", false)?
+            add_text(log, "c\nlast words")?
             std.sys.Fs.rename(log, "$dir/app.2.log")?
             std.sys.write_text(log, "d\n")?
             std.sys.Fs.rename(log, "$dir/app.1.log")?
@@ -629,7 +635,7 @@ test "a file is followed over a restart and a rotation" {
             assert read_all(mut r, note)? == 11
             r.until = 0
             assert read_all(mut r, note)? == 11
-            let _ = append(log, " yet\n", false)?
+            add_text(log, " yet\n")?
             assert read_all(mut r, note)? == 12
             // A new file that is made again before it has a line. What was read is not read again.
             for f in ["$dir/app.2.log", "$dir/app.1.log"] { std.sys.Fs.remove(f)? }

@@ -8,6 +8,7 @@ One program takes in the lines, keeps them, finds them again, and draws the page
 - **Counting is cheaper than reading.** A block knows how many lines have which status, service or level, so these counts need no lines at all.
 - **A crash loses nothing.** A request goes into a log on the disk before the sender hears "yes". Once a second the log is put on the disk for good, so only a power cut can take the last second. [`crash.py`](../bench/crash.py) kills the program over and over while lines pour in, and looks for every single one.
 - **A request goes in whole or not at all.** That is also so when it is killed in the middle, or when the disk is full.
+- **A full disk loses nothing either.** Bloodsaw always keeps 16 MB apart to pack what it took. macOS can also take bytes for which there is no room in the end, and drop them later. So on a Mac with less than 4 GB free, a request has to be on the disk for good before the sender hears "yes". A block only takes the place of its log after it could be read back. [`full.py`](../bench/full.py) fills disks to the last byte while lines pour in.
 - **Damage doesn't spread.** Everything on the disk has a checksum. If a block is damaged, answers have everything else, and say how many lines are missing.
 - **Senders never wait for questions.** Lines and questions have threads of their own. Questions share the cores among each other.
 - **It has no parts to install.** The page, the font and the icons are inside the program.
@@ -27,7 +28,7 @@ A table in memory becomes a block when it has 60,000 lines, or 128 MB of request
 
 ## Where to start in the code
 
-The code is in [`src`](../src), about 12,000 lines with its tests.
+The code is in [`src`](../src), about 14,000 lines with its tests.
 
 - [`intake.blood`](../src/intake.blood) reads what senders send, and [`draft.blood`](../src/draft.blood) finds the fields, the time and the status in a line.
 - [`table.blood`](../src/table.blood) keeps the newest lines in memory, and [`store.blood`](../src/store.blood) the logs and the files.

@@ -173,7 +173,8 @@ priv fn Piece.start(p: Piece) -> Vec<u8> {
     b[..b.len() - 1].to_vec()
 }
 
-/// Whether the words follow each other in a text.
+/// Whether the words follow each other in a text. This goes through the pieces once, from all places at the same time, so that
+/// a search with many gaps doesn't have to try them one after the other.
 pub fn has_words(s: [u8], seq: Vec<Piece>) -> bool {
     if seq.len() == 1 {
         let at: u64 = 0
@@ -189,8 +190,34 @@ pub fn has_words(s: [u8], seq: Vec<Piece>) -> bool {
         words.push(w)
         at = w.to
     }
-    for i in 0..words.len() { if follows(s, words, i, seq, 0) { return true } }
-    false
+    // In front of which words this piece can be, and already known for the one after the next.
+    let here: Vec<u64> = [i for i in 0..words.len()]
+    let skip: Vec<u64> = []
+    for k in 0..seq.len() {
+        let known = std.mem.take(mut skip)
+        let next: Vec<u64> = []
+        if seq[k] is .Gap {
+            // `a*` and then `*b` can be one word: `a…b`.
+            if k > 0 && k + 1 < seq.len() && seq[k - 1] is .Like(a) && seq[k + 1] is .Like(b) {
+                let both = a.clone()
+                both.push_bytes(b)
+                let low: Vec<u8> = []
+                for i in here { if i > 0 {
+                    lower_into(s[words[i - 1].from..words[i - 1].to], mut low)
+                    if fits(low, both) { skip.push(i) }
+                } }
+            }
+            if here.len() > 0 { for i in here[0]..=words.len() { next.push(i) } }
+        } else { for i in here { if i < words.len() && seq[k].fits(s[words[i].from..words[i].to]) { next.push(i + 1) } } }
+        if known.len() > 0 {
+            next.append_move(move known)
+            next.sort()
+            next.dedup()
+        }
+        here = next
+        if here.len() == 0 && skip.len() == 0 { return false }
+    }
+    here.len() > 0
 }
 
 /// The same for a value of a field. In JSON, the words have to be in one and the same text, and names don't count.
@@ -215,24 +242,6 @@ priv fn any_has_words(c: std.json.Cursor, seq: Vec<Piece>) -> bool fails { std.j
         .Null => false
         _ => has_words(std.bytes.trim_ascii(v.raw()?), seq)
     }
-}
-
-/// Whether the pieces from `k` on follow each other from word `i` on.
-priv fn follows(s: [u8], words: Vec<Word>, i: u64, seq: Vec<Piece>, k: u64) -> bool {
-    if k == seq.len() { return true }
-    if seq[k] is .Gap {
-        // `a*` and then `*b` can be one word: `a…b`.
-        if k > 0 && k + 1 < seq.len() && i > 0 && seq[k - 1] is .Like(a) && seq[k + 1] is .Like(b) {
-            let both = a.clone()
-            both.push_bytes(b)
-            let low: Vec<u8> = []
-            lower_into(s[words[i - 1].from..words[i - 1].to], mut low)
-            if fits(low, both) && follows(s, words, i, seq, k + 2) { return true }
-        }
-        for j in i..=words.len() { if follows(s, words, j, seq, k + 1) { return true } }
-        return false
-    }
-    i < words.len() && seq[k].fits(s[words[i].from..words[i].to]) && follows(s, words, i + 1, seq, k + 1)
 }
 
 /// The number in a text, if it is one.
@@ -517,6 +526,27 @@ priv fn Table.by_pattern(mut t: Table, col: u64, known: Vec<Known>, good: (u8, [
     rows
 }
 
+/// Whether two patterns are the same, apart from capitals. What stands for a hole isn't a letter.
+priv fn same_pattern(a: [u8], b: [u8]) -> bool {
+    if same_letters(a, b) { return true }
+    let at: u64 = 0
+    let from: u64 = 0
+    loop {
+        let (x, y) = (hole_after(a, at), hole_after(b, from))
+        if !equal(a[at..x], b[from..y], true) { return false }
+        if x == a.len() || y == b.len() { return x == a.len() && y == b.len() }
+        if a[x] != b[y] { return false }
+        at = x + 1
+        from = y + 1
+    }
+}
+
+/// Where the next hole of a pattern is, or its end.
+priv fn hole_after(s: [u8], from: u64) -> u64 {
+    for i in from..s.len() { if s[i] >= HOLE_UUID { return i } }
+    s.len()
+}
+
 /// The lines whose whole value is this one. The value is split as those in the column were, and then its pattern has to be
 /// there, and its words in the holes.
 priv fn Table.whole_known(mut t: Table, col: u64, loose: bool, s: str, must: Test) -> Vec<Known> needs { Source } fails { Damaged } {
@@ -539,8 +569,8 @@ priv fn Table.whole_known(mut t: Table, col: u64, loose: bool, s: str, must: Tes
             known.push(if holes > 0 { .Look } else if must.passes(loose, entry[0], entry[1..]) { .Yes } else { .No })
             continue
         }
-        let first_way = if loose { word_is(entry[1..], pattern) || same_letters(entry[1..], pattern) } else { std.bytes.eq(entry[1..], pattern) }
-        if !first_way && !(two && same_letters(entry[1..], other)) {
+        let first_way = if loose { same_pattern(entry[1..], pattern) } else { std.bytes.eq(entry[1..], pattern) }
+        if !first_way && !(two && same_pattern(entry[1..], other)) {
             known.push(.No)
             continue
         }
@@ -1077,17 +1107,19 @@ priv fn varied_table(n: u64) -> Table {
         t.put(m, TAG_STR, id[..32])
         let p = t.column(m, "@list")
         if i % 8 == 0 { t.put(p, TAG_JSON, "[${h % 10_000_000}, ${i % 90}, \"up\\ndown\\t${i % 77}x\"]") }
+        let r = t.column(p, "city")
+        if i % 5 == 0 { t.put(r, TAG_STR, "Århus-${h % 3000}-Øst") }
     }
     t
 }
 
-const QUESTIONS: [str; 70] = [
+const QUESTIONS: [str; 72] = [
     "", "timeout", "TIMEOUT", "refused", "connection refused", "\"connection refused\"", "\"refused connection\"", "user", "200", "404", "\"status 200\"", "\"status 404\"", "1.1", "\"HTTP 1.1 200\"", "product",
     "needle77x", "needle*", "*edle*", "user1*", "user*", "10.0.1.7", "10.0.*", "added", "größe", "gr*e", "blk_", "waiting**time", "waiting**numbers", "\"no numbers\"", "ms", "*ms", "2s", "hay -odd", "nothere", "nothere99",
     "service:web", "service:api-1", "service:Api*", "-service:web", "status:error", "status:err -404", "status:(error OR warn)", "@http.status_code:200", "@http.status_code:>=500", "@http.status_code:[300 TO 400]", "@http.status_code:<300 timeout",
     "-@http.status_code:*", "@duration:<0", "@duration:[100 TO 2000]", "@duration:>99999", "@duration:-7.5", "@usr.id:u-17-x", "@usr.id:u-1?-*", "@usr.id:U*", "@langs:en", "@langs:*", "@items.id:7", "@items.tags:t2", "@items.id:[40 TO 45]",
     "CIDR(@network.client.ip,11.0.0.0/8,12.0.1.0/24)", "*:web", "service:web OR (status:error user*)",
-    "@list:16", "@list:>9000000", "*:down", "*:ndown", "*:16x", "*:\"up down\"", "*:\"16 up\"", "*:id",
+    "@list:16", "@list:>9000000", "*:down", "*:ndown", "*:16x", "*:\"up down\"", "*:\"16 up\"", "*:id", "re**failed**after**s", "user**in**9",
 ]
 
 test "a table in memory, a block and plain code all find the same lines" {
@@ -1099,6 +1131,8 @@ test "a table in memory, a block and plain code all find the same lines" {
     let id = std.enc.hex_str(std.hash.blake3("5"))
     let uuid = "${id[..8]}-${id[8..12]}-${id[12..16]}-${id[16..20]}-${id[20..32]}"
     for q in ["trace_id:${id[..32]}", "trace_id:${id[..31]}", "trace_id:${id[..10]}*", uuid.clone(), "\"$uuid failed\"", id[20..32].clone(), id[8..12].clone(), std.text.ascii_upper_str(id[..8].clone()), "*:${id[..32]}", "\"id ${id[..24]} ok\"", "*:\"en nl\"", "pattern:\"request * failed timeout after *\"", "pattern:\"request $uuid failed timeout after *\"", "pattern:\"* logged in from größe *\"", "pattern:\"waiting for some time no numbers here\"", "-pattern:\"error status 404 for *\""] { asked.push(q.clone()) }
+    // A city with letters outside ASCII, in capitals and not.
+    for n in [std.hash.mix64(1) % 3000, std.hash.mix64(501) % 3000] { for q in ["city:Århus-$n-Øst", "city:århus-$n-øst", "city:ÅRHUS-$n-ØST", "city:århus-$n-ost", "city:århus-$n-*"] { asked.push(q.clone()) } }
     // Numbers that begin with something, in every kind of hole.
     for start in ["1", "10", "10.0", "10.0.", "10.0.1", "10.0.1.", "10.0.1.1", "4", "40", "404", "0", "00", "2", "20", "200", "3", "30", "5", "50", "7", "9", "99", "1.", "1.2", "12", "u", "u1", id[..1].clone(), id[..3].clone(), "a", "z9"] { for q in ["$start*", "-$start*", "*:$start*", "@n:$start*", "@http.status_code:$start*"] { asked.push(q.clone()) } }
     let wrong: Vec<str> = []
@@ -1133,6 +1167,18 @@ test "a table in memory, a block and plain code all find the same lines" {
         assert rows.count(3_000) == hot.count(3_000) && rows.count(3_000) > 10
     }
     assert std.text.join(wrong, "; ") == "" && quick > 40
+}
+
+test "words with any others between them" {
+    let long = "a b ".repeat(4_000)
+    for (q, text, want) in [
+        ("waiting**time", "waiting for some time", true), ("waiting**time", "Waitingtime", true), ("waiting**time", "some time waiting", false), ("waiting**time", "waitingfor it, the whole daytime.", true), ("waiting**time", "waiting", false),
+        ("a**b**c", "axb c", true), ("a**b**c", "abc", true), ("a**b**c", "a b c", true), ("a**b**c", "a x bbc y", true), ("a**b**c", "a c b", false), ("a**b**c", "ac b", false), ("a**b**c", "x-a-b-c", true),
+        ("a**a**b**a**a**b**c", long.clone(), false), ("a**a**b**a**a**b**b", long, true)
+    ] {
+        let found = match parse_search(q)? { .Text { seq, .. } => has_words(text, seq), _ => !want }
+        assert found == want
+    }
 }
 
 test "the notes skip a block without the word" {

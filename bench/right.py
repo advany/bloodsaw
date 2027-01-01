@@ -132,6 +132,9 @@ def R(pattern):
                 if seen[w]: return True
         return False
     return test
+def Far(*parts):
+    """Words with any others between them, or none: a**b."""
+    p = re.compile('(?:^|\0)' + '.*'.join(map(re.escape, parts)) + '(?:\0|$)', re.S); return lambda l: any(p.search('\0'.join(ws)) for ws in l.main)
 def number(x):
     if isinstance(x, bool): return None
     try: return float(x)
@@ -182,7 +185,7 @@ questions = [
     ('@status:shipped', F('@status', 'shipped')), ('@status:warn', F('@status', 'warn')), ('@status:WARN', F('@status', 'WARN')), ('@status:200', F('@status', '200')), ('@status:error', F('@status', 'error')), ('-@status:*', Not(Has('@status'))), (f'@ref:{(ref := some("@ref"))}', F('@ref', ref)), ('@ref:00000007', F('@ref', '00000007')), ('@ref:7', F('@ref', '7')), ('@ref:0000000*', G('@ref', '0000000.*')), ('@ref:<100', N('@ref', lambda n: n < 100)), ('*:00000007', Any('00000007')),
     ('@amount:1000000', F('@amount', '1000000')), ('@amount:1e6', F('@amount', '1e6')), ('@amount:2500', F('@amount', '2500')), ('@amount:>999999', N('@amount', lambda n: n > 999999)), ('@amount:0', F('@amount', '0')),
     ('CIDR(@network.client.ip,10.1.0.0/16)', inside('@network.client.ip', '10.1.0.0/16')), ('CIDR(@network.client.ip,10.0.0.0/22,2001:db8::/112)', inside('@network.client.ip', '10.0.0.0/22', '2001:db8::/112')), ('*:red', Any('red')), ('*:denied', Any('denied')), ('*:"things 77"', Any('things', '77')), ('*:nothing', Any('nothing')),
-    ('*:"cat"', Any('cat')), ('filename:made.log', F('filename', 'made.log')), ('"payment of" -level', And(W('payment', 'of'), Not(W('level')))), ('@order:>9990000', N('@order', lambda n: n > 9990000)), (f'blk_ {block}', And(W('blk_'), W(block))), ('exception', W('exception')), ('terminating status:info', And(W('terminating'), F('status', 'info'))),
+    ('*:"cat"', Any('cat')), ('filename:made.log', F('filename', 'made.log')), ('"payment of" -level', And(W('payment', 'of'), Not(W('level')))), ('@order:>9990000', N('@order', lambda n: n > 9990000)), (f'blk_ {block}', And(W('blk_'), W(block))), ('exception', W('exception')), ('time**after', Far('time', 'after')), ('conn**us**by**1', Far('conn', 'us', 'by', '1')), ('re**i**l**0', Far('re', 'i', 'l', '0')), ('terminating status:info', And(W('terminating'), F('status', 'info'))),
     ('"received exception"', W('received', 'exception')), ('50010', W('50010')), ('*addStoredBlock', R('.*addstoredblock')), ('snmpd', W('snmpd')), ('"got trap"', W('got', 'trap')), ('kernel -acpi', And(W('kernel'), Not(W('acpi')))), ('@commit.operation:create', F('@commit.operation', 'create')), ('@commit.collection:app.bsky.feed.post @commit.record.langs:en', And(F('@commit.collection', 'app.bsky.feed.post'), F('@commit.record.langs', 'en'))),
     ('@commit.record.langs:(en OR ja) -@commit.record.reply.root.uri:*', And(Or(F('@commit.record.langs', 'en'), F('@commit.record.langs', 'ja')), Not(Has('@commit.record.reply.root.uri')))), ('@did:did:plc:a*', G('@did', 'did:plc:a.*')), ('@kind:identity', F('@kind', 'identity')), ('*:cat OR *:dog', Or(Any('cat'), Any('dog'))),
 ]
