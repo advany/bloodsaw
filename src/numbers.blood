@@ -37,9 +37,10 @@ pub fn cost_of(xs: [u64]) -> Cost {
     Cost { plain: bits_of(high - low), steps: sum / xs.len() }
 }
 
-/// How a list of numbers is packed: as steps or not, in how many bytes, and from where it counts.
+/// How a list of numbers is packed: as steps or not, in how many bytes, and from where it counts. And the smallest and the
+/// largest of them.
 @derive(Copy)
-pub struct Packing { pub how: u8, pub base: u64 }
+pub struct Packing { pub how: u8, pub base: u64, pub low: u64 = 0, pub high: u64 = 0 }
 
 pub fn Packing.width(p: Packing) -> u64 { (p.how & 15).to_u64() }
 pub fn Packing.has_steps(p: Packing) -> bool { p.how & 16 != 0 }
@@ -81,17 +82,23 @@ pub fn push_planes(mut out: Vec<u8>, xs: [u64]) -> Packing {
             for i in 0..n { to[i] = ((xs[i] - base) >> shift).to_u8() }
         }
     }
-    Packing { how: (if steps { 16 } else { 0 }) | width.to_u8(), base }
+    Packing { how: (if steps { 16 } else { 0 }) | width.to_u8(), base, low, high }
 }
 
 pub fn push_packing(mut out: Vec<u8>, p: Packing) {
     out.push(p.how)
     out.push_u64_le(p.base)
+    if p.has_steps() { push_len(mut out, p.base - p.low) }
+    push_len(mut out, p.high - p.low)
 }
 
+@overflow(wrap)
 pub fn read_packing(b: [u8], mut at: u64) -> Packing {
     at += 9
-    Packing { how: b[at - 9], base: std.bytes.load_u64_le(b, at - 8) }
+    let p = Packing { how: b[at - 9], base: std.bytes.load_u64_le(b, at - 8) }
+    p.low = if p.has_steps() { p.base - read_len(b, mut at) } else { p.base }
+    p.high = p.low + read_len(b, mut at)
+    p
 }
 
 /// Numbers with how they are packed in front of them.
@@ -209,7 +216,8 @@ test "numbers come back" {
 test "numbers that go up slowly take one byte each" {
     let out: Vec<u8> = []
     push_numbers(mut out, [1_700_000_000_000 + i * 3 for i in 0..1000u64])
-    assert out.len() == 1009
+    // How, from where, how far down and how far up, and a byte for each.
+    assert out.len() == 1012
     assert cost_of([10, 11, 12]).steps == 1
 }
 

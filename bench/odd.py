@@ -5,7 +5,7 @@ In the end it reads every line back, before and after a restart, because a bad l
 import gzip, http.client, json, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
 
 bin, seconds, seed = sys.argv[1], float((sys.argv[2:] or [40])[0]), int((sys.argv[3:] or [time.time_ns() % 10 ** 6])[0])
-port, KEY = int(os.environ.get('PORT', 7791)), 'key_odd'; work = tempfile.mkdtemp(prefix='odd-', dir=os.environ.get('TMP_IN')); over = threading.Event(); lock = threading.Lock(); seen, trouble, recent = {}, [], []
+port, KEY = int(os.environ.get('PORT', 17791)), 'key_odd'; work = tempfile.mkdtemp(prefix='odd-', dir=os.environ.get('TMP_IN')); over = threading.Event(); lock = threading.Lock(); seen, trouble, recent = {}, [], []
 
 deep = lambda n, a='[', b=']': a * n + '1' + b * n
 NASTY = [0, -1, 1, 2 ** 31, 2 ** 53 + 1, 2 ** 63 - 1, 2 ** 63, 2 ** 64, -2 ** 63, -2 ** 63 - 1, 10 ** 30, 1e308, -1e308, 5e-324, 0.1, -0.0, True, False, None, '', ' ', '\0', '\ufffd', '\ud7ff', '𝕏🩸' * 9, 'é' * 300, 'a' * 70000, '1' * 400, '-', '*', '**', '?', '\\', '"', '\n\n', '{', '{"a":', '[1,2', '{"a":{"b":[{"c":1}]}}', 'NaN', 'Infinity',
@@ -114,6 +114,8 @@ def syslog():
         except OSError: pass
         time.sleep(.002)
 
+with socket.socket() as s:
+    if s.connect_ex(('127.0.0.1', port)) == 0: sys.exit(f'Something else answers on port {port}. Choose another one with PORT=')
 log = open(work + '.log', 'w+')
 def start():
     p = subprocess.Popen([bin, '--data', work, '--port', str(port), '--syslog', str(port + 1), '--keep', '0'], env={**os.environ, 'BLOODSAW_KEY': KEY}, stdout=subprocess.DEVNULL, stderr=log)

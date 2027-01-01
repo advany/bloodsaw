@@ -124,6 +124,48 @@ pub fn Noted.add(mut n: Noted, word: [u8]) {
     if last > 0 && last < word.len() && word[last - 1] == '.' && is_noted(word[..last - 1]) { n.hashes.push(word_hash(word[..last - 1], mut n.scratch)) }
 }
 
+/// How an id in a pool begins is noted as well: its first five digits. Then a search for 16089* can leave most pools closed.
+@overflow(wrap)
+pub fn number_start(x: u64) -> Option<u64> {
+    if x < 10_000 { return .None }
+    let five = x
+    while five >= 100_000 { five = five / 10 }
+    .Some(std.hash.mix64(0x51_0000_0000 | five))
+}
+
+@overflow(wrap)
+pub fn hex_start(word: [u8]) -> Option<u64> {
+    if word.len() < 5 { return .None }
+    let five: u64 = 0
+    for c in word[..5] {
+        if !(is_digit(c) || (c | 32) >= 'a' && (c | 32) <= 'f') { return .None }
+        five = five << 4 | hex_value(c).to_u64()
+    }
+    .Some(std.hash.mix64(0x52_0000_0000 | five))
+}
+
+/// What has to be in the notes if a word of this stream begins with a text, as far as that is known.
+@overflow(wrap)
+pub fn start_wanted(head: [u8], text: [u8], pools: Vec<Pool>) -> Option<u64> {
+    if head[0] == POOLED { return if pools[head[1].to_u64()].style == STYLE_TEXT { .None } else { hex_start(text) } }
+    if head[0] != SHAPE { return .None }
+    let at: u64 = 2
+    let len = read_len(head, mut at)
+    at += len
+    for _ in 0..head[1] {
+        let skip = read_len(head, mut at)
+        at += skip
+    }
+    // Without zeros in front, and from a pool.
+    if head[at] != 0 || head[at + 1] == 0 || text.len() < len + 5 { return .None }
+    let five: u64 = 0
+    for c in text[len..len + 5] {
+        if !is_digit(c) { return .None }
+        five = five * 10 + (c - '0').to_u64()
+    }
+    number_start(five)
+}
+
 /// The parts of a UUID are words too.
 pub fn Noted.add_uuid(mut n: Noted, word: [u8]) {
     n.add(word[0..8])
@@ -243,7 +285,10 @@ priv fn push_pooled(mut head: Vec<u8>, mut out: Vec<u8>, w: Words, style: u8, di
             push_hex_bytes(mut t.raw, word)
             t.pools[p].words.intern(t.raw)
         }
-        if t.pools[p].words.len() > before { if style == STYLE_UUID { t.noted.add_uuid(word) } else { t.noted.add(word) } }
+        if t.pools[p].words.len() > before {
+            if style == STYLE_UUID { t.noted.add_uuid(word) } else { t.noted.add(word) }
+            if style != STYLE_TEXT && hex_start(word) is .Some(h) { t.noted.hashes.push(h) }
+        }
         codes.push(code.to_u64())
     }
     head.push(POOLED)
@@ -352,7 +397,9 @@ priv fn push_shape(mut head: Vec<u8>, mut out: Vec<u8>, w: Words, mut t: StreamT
             for x in numbers[k] {
                 t.raw.clear()
                 t.raw.push_u64_le(x)
+                let before = t.pools[p].words.len()
                 codes.push(t.pools[p].words.intern(t.raw).to_u64())
+                if t.pools[p].words.len() > before && number_start(x) is .Some(h) { t.noted.hashes.push(h) }
             }
             head.push(p.to_u8() + 1)
             push_packing(mut head, push_planes(mut out, codes))
@@ -814,9 +861,8 @@ pub fn is_elsewhere(head: [u8], text: [u8], whole: bool, loose: bool, pools: Vec
     let pool = head[at + 1].to_u64()
     at += 2
     let packing = read_packing(head, mut at)
-    if pool == 0 && packing.has_steps() { return false }
-    let low = if pool > 0 { pools[pool - 1].low } else { packing.base }
-    let high = if pool > 0 { pools[pool - 1].high } else { packing.top() }
+    let low = if pool > 0 { pools[pool - 1].low } else { packing.low }
+    let high = if pool > 0 { pools[pool - 1].high } else { packing.high }
     if whole || to < text.len() { return width > 0 && digits != width || x < low || x > high }
     if width > 0 { return digits > width || x * POWERS[width - digits] > high || x * POWERS[width - digits] + (POWERS[width - digits] - 1) < low }
     for k in 0..=19 - digits {
@@ -956,19 +1002,8 @@ priv fn numbers_for(words: Words, parts: Vec<Packed>, text: [u8], whole: bool, l
     .Numbers(wanted)
 }
 
-/// Whether a list of packed numbers can have one between these two. Of numbers that go in steps, nobody knows.
-@overflow(wrap)
-priv fn can_have(p: Packing, low: u64, high: u64) -> bool {
-    p.has_steps() || high >= p.base && low <= p.top()
-}
-
-/// The largest number that can be there, if they don't go in steps.
-@overflow(wrap)
-priv fn Packing.top(p: Packing) -> u64 {
-    let bits = p.width() * 8
-    let size = if bits >= 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
-    if p.base > std.u64.MAX - size { std.u64.MAX } else { p.base + size }
-}
+/// Whether a list of packed numbers can have one between these two.
+priv fn can_have(p: Packing, low: u64, high: u64) -> bool { high >= p.low && low <= p.high }
 
 /// Leaves only the lines whose number is in one of these ranges. Returns whether any are left. With `places` the numbers
 /// are places in a pool, which can be many.
@@ -1134,5 +1169,6 @@ test "the same id in two holes is kept once" {
     push_stream(mut heads, mut a, w, false, mut t)
     push_stream(mut heads, mut b, w, false, mut t)
     assert t.pools.len() == 1 && t.pools[0].words.len() == 50 && t.pools[0].width() == 16
-    assert t.noted.hashes.len() == 50 && b.len() < 80
+    // Each of them, and how each of them begins.
+    assert t.noted.hashes.len() == 100 && b.len() < 80
 }

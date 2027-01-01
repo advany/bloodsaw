@@ -108,6 +108,8 @@ pub struct Opened {
     pub pools: Vec<Pool> = []
     priv pool_places: Vec<(Place, u64)> = []
     priv has_pools: bool = false
+    priv start: u64 = 0
+    priv start_there: bool = true
     priv spare: Vec<Vec<u16>> = []
 }
 
@@ -493,6 +495,18 @@ pub fn all_there(info: BlockInfo) -> bool needs { Source } {
     done ?? false
 }
 
+/// Whether the notes say that an id of this block can begin like this. Every pattern of the block asks for the same.
+priv fn Opened.is_noted_start(mut o: Opened, h: u64) -> bool needs { Source } fails { Damaged } {
+    if o.start == h { return o.start_there }
+    o.start = h
+    o.start_there = true
+    if o.info.notes > 0 {
+        Source.read(o.info.at + o.info.notes_at + bucket_of(h, o.info.notes) * BUCKET, BUCKET, mut o.buffer)?
+        o.start_there = is_in(o.buffer, h)
+    }
+    o.start_there
+}
+
 /// Makes sure that the bytes of a place are unpacked. `bytes_at` has them, until another place is opened.
 pub fn Opened.open_at(mut o: Opened, p: Place) needs { Source } fails { Damaged } {
     if p.len == 0 { return }
@@ -618,6 +632,7 @@ pub fn Table.need_stream(mut t: Table, col: u64, code: u64, stream: u64) needs {
 /// for blocks. The stream stays closed if its head says enough, and mostly it does.
 pub fn Table.find_in_stream(mut t: Table, col: u64, code: u64, stream: u64, word: [u8], whole: bool, loose: bool, mut memo: Vec<Asked>) -> Option<Bits> needs { Source } fails { Damaged } {
     if is_elsewhere(t.cols[col].heads.at(stream), word, whole, loose, t.opened.pools) { return .None }
+    if !whole && start_wanted(t.cols[col].heads.at(stream), word, t.opened.pools) is .Some(h) && !t.opened.is_noted_start(h)? { return .None }
     for p in pools_of(t.cols[col].heads.at(stream)) { t.need_pool(p)? }
     let lines = t.cols[col].counts[code - 1].to_u64()
     let seen = glance(t.cols[col].heads.at(stream), word, whole, loose, t.opened.pools, mut memo)
